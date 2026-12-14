@@ -659,6 +659,27 @@ if(USE_UB)
   endif()
 endif()
 
+if(USE_NPU_URMA)
+  # Engine-level NPU URMA run on the test-only loopback hcomm adapter (no NPU
+  # hardware). The adapter source is already part of tent_xport_npu_urma when
+  # USE_NPU_URMA_MOCK is on.
+  if(USE_NPU_URMA_MOCK)
+    add_executable(tent_npu_urma_loopback_engine_test
+                   npu_urma_loopback_engine_test.cpp)
+    target_link_libraries(tent_npu_urma_loopback_engine_test
+                          PRIVATE gtest gtest_main tent_link_group)
+    target_include_directories(
+      tent_npu_urma_loopback_engine_test
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+              ${CMAKE_CURRENT_SOURCE_DIR}/npu_urma_mock)
+    add_test(NAME tent_npu_urma_loopback_engine_test
+             COMMAND tent_npu_urma_loopback_engine_test)
+    set_tests_properties(
+      tent_npu_urma_loopback_engine_test
+      PROPERTIES ENVIRONMENT "MC_TENT_NPU_URMA_MOCK=1" TIMEOUT 120)
+  endif()
+endif()
+
 # End-to-end failover test: drives real TransferEngineImpl with
 # FaultProxyTransport-wrapped fakes to exercise resubmitTransferTask.
 add_executable(tent_engine_failover_e2e_test engine_failover_e2e_test.cpp)

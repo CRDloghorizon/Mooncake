@@ -63,6 +63,8 @@ enum TransportType : int {
     FABRIC,
     MLU,
     MEMFABRIC,
+    // Appended before the sentinel so existing serialized values stay stable.
+    NPU_URMA,
     // Sentinel: must remain the last enumerator.
     kNumTransportTypes,
 };
@@ -114,6 +116,8 @@ inline const char* transportTypeName(TransportType type) {
             return "fabric";
         case MEMFABRIC:
             return "memfabric";
+        case NPU_URMA:
+            return "npu_urma";
         case kNumTransportTypes:
             return "unknown";
     }
@@ -140,6 +144,7 @@ inline TransportType parseTransportType(const std::string& str) {
     if (str == "hylink") return HYLINK;
     if (str == "fabric") return FABRIC;
     if (str == "memfabric") return MEMFABRIC;
+    if (str == "npu_urma") return NPU_URMA;
     return UNSPEC;
 }
 

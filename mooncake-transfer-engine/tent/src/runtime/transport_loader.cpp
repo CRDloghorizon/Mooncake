@@ -25,6 +25,10 @@
 #include "tent/transport/ub/ub_transport.h"
 #endif
 
+#ifdef USE_NPU_URMA
+#include "tent/transport/npu_urma/npu_urma_transport.h"
+#endif
+
 #ifdef USE_CUDA
 #include "tent/transport/nvlink/nvlink_transport.h"
 #include "tent/transport/mnnvl/mnnvl_transport.h"
@@ -105,6 +109,13 @@ Status TransferEngineImpl::loadTransports() {
     if (conf_->get("transports/ub/enable", false) &&
         topology_->getNicCount(Topology::NIC_UB)) {
         transport_list_[UB] = std::make_shared<UbTransport>();
+    }
+#endif
+
+#ifdef USE_NPU_URMA
+    if (conf_->get("transports/npu_urma/enable", false) &&
+        topology_->getNicCount(Topology::NIC_NPU_URMA)) {
+        transport_list_[NPU_URMA] = std::make_shared<NpuUrmaTransport>();
     }
 #endif
 

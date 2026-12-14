@@ -206,6 +206,27 @@ Status ControlClient::bootstrapUb(const std::string& server_addr,
     return Status::OK();
 }
 
+Status ControlClient::bootstrapNpuUrma(const std::string& server_addr,
+                                       const NpuUrmaBootstrapDesc& request,
+                                       NpuUrmaBootstrapDesc& response) {
+    std::string request_raw, response_raw;
+    json j = request;
+    request_raw = j.dump();
+    CHECK_STATUS(tl_rpc_agent.call(server_addr, BootstrapNpuUrma, request_raw,
+                                   response_raw));
+    try {
+        response = json::parse(response_raw).get<NpuUrmaBootstrapDesc>();
+    } catch (const std::exception& e) {
+        return Status::MalformedJson(
+            std::string("Malformed NPU URMA bootstrap response: ") + e.what() +
+            LOC_MARK);
+    }
+    if (!response.reply_msg.empty()) {
+        return Status::RpcServiceError(response.reply_msg + LOC_MARK);
+    }
+    return Status::OK();
+}
+
 Status ControlClient::sendData(const std::string& server_addr,
                                uint64_t peer_mem_addr, void* local_mem_addr,
                                size_t length) {
@@ -481,6 +502,11 @@ ControlService::ControlService(const std::string& type,
             onBootstrapUb(request, response);
         });
     rpc_server_->registerFunction(
+        BootstrapNpuUrma,
+        [this](const std::string_view& request, std::string& response) {
+            onBootstrapNpuUrma(request, response);
+        });
+    rpc_server_->registerFunction(
         SendData,
         [this](const std::string_view& request, std::string& response) {
             onSendData(request, response);
@@ -546,6 +572,10 @@ ControlService::~ControlService() {
     {
         std::lock_guard<std::mutex> lock(ub_bootstrap_callback_mutex_);
         ub_bootstrap_callback_ = {};
+    }
+    {
+        std::lock_guard<std::mutex> lock(npu_urma_bootstrap_callback_mutex_);
+        npu_urma_bootstrap_callback_ = {};
     }
     rpc_server_.reset();
 }
@@ -685,6 +715,38 @@ void ControlService::onBootstrapUb(const std::string_view& request,
     } catch (const std::exception& e) {
         response_desc.reply_msg =
             std::string("Malformed UB bootstrap request: ") + e.what();
+    }
+    json j = response_desc;
+    response = j.dump();
+}
+
+void ControlService::onBootstrapNpuUrma(const std::string_view& request,
+                                        std::string& response) {
+    NpuUrmaBootstrapDesc response_desc;
+    try {
+        auto request_desc =
+            json::parse(std::string(request)).get<NpuUrmaBootstrapDesc>();
+        int ret = -1;
+        {
+            // Callback replacement during uninstall is serialized with
+            // invocation, so an in-flight bootstrap cannot outlive the NPU
+            // URMA transport object it targets.
+            std::lock_guard<std::mutex> lock(npu_urma_bootstrap_callback_mutex_);
+            if (npu_urma_bootstrap_callback_) {
+                ret = npu_urma_bootstrap_callback_(request_desc, response_desc);
+            } else {
+                response_desc.reply_msg =
+                    "NPU URMA bootstrap callback is not registered";
+            }
+        }
+        if (ret != 0 && response_desc.reply_msg.empty()) {
+            response_desc.reply_msg =
+                "NPU URMA bootstrap callback failed, ret=" +
+                std::to_string(ret);
+        }
+    } catch (const std::exception& e) {
+        response_desc.reply_msg =
+            std::string("Malformed NPU URMA bootstrap request: ") + e.what();
     }
     json j = response_desc;
     response = j.dump();

@@ -119,6 +119,96 @@ inline void from_json(const nlohmann::json& j, UbBootstrapDesc& desc) {
     desc.reply_msg = j.value("reply_msg", "");
 }
 
+// NPU URMA (hcomm UB CTP) has its own endpoint/channel object model: the
+// peer needs an EndpointDesc plus socket role, listen port and channelName to
+// create a channel, and remote memory is exchanged by the hcomm handshake
+// itself rather than by this envelope. Keep a dedicated envelope so no
+// transport has to smuggle native identifiers through another one's fields.
+struct NpuUrmaBootstrapDesc {
+    uint32_t protocol_version = 1;
+    std::string segment_name;
+    std::string local_nic_path;
+    std::string peer_nic_path;
+    // Local endpoint identity, flattened to keep the wire format simple.
+    uint32_t local_protocol = 0;     // hcomm CommProtocol
+    uint32_t local_addr_type = 0;    // hcomm CommAddrType
+    std::string local_addr_hex;      // EID as 32 hex characters
+    uint32_t local_loc_type = 0;     // 0 = device, 1 = host
+    uint32_t local_dev_phy_id = 0;
+    uint32_t local_super_dev_id = 0;
+    uint32_t local_super_pod_idx = 0;
+    uint32_t local_server_idx = 0;
+    int local_device_id = -1;
+    uint32_t listen_port = 0;
+    uint32_t role = 0;               // 0 = client, 1 = server
+    std::string channel_name;
+    uint32_t channel_num = 0;
+    uint32_t notify_num = 0;
+    // The built-in host CPU URMA channel requires exchangeAllMems; remote
+    // memory handles are therefore never carried here.
+    bool exchange_all_mems = true;
+    uint64_t endpoint_generation = 0;
+    uint64_t segment_generation = 0;
+    std::vector<std::string> capabilities;
+    std::string reply_msg;
+};
+
+inline void to_json(nlohmann::json& j, const NpuUrmaBootstrapDesc& desc) {
+    j = nlohmann::json{
+        {"protocol_version", desc.protocol_version},
+        {"segment_name", desc.segment_name},
+        {"local_nic_path", desc.local_nic_path},
+        {"peer_nic_path", desc.peer_nic_path},
+        {"local_protocol", desc.local_protocol},
+        {"local_addr_type", desc.local_addr_type},
+        {"local_addr_hex", desc.local_addr_hex},
+        {"local_loc_type", desc.local_loc_type},
+        {"local_dev_phy_id", desc.local_dev_phy_id},
+        {"local_super_dev_id", desc.local_super_dev_id},
+        {"local_super_pod_idx", desc.local_super_pod_idx},
+        {"local_server_idx", desc.local_server_idx},
+        {"local_device_id", desc.local_device_id},
+        {"listen_port", desc.listen_port},
+        {"role", desc.role},
+        {"channel_name", desc.channel_name},
+        {"channel_num", desc.channel_num},
+        {"notify_num", desc.notify_num},
+        {"exchange_all_mems", desc.exchange_all_mems},
+        {"endpoint_generation", desc.endpoint_generation},
+        {"segment_generation", desc.segment_generation},
+        {"capabilities", desc.capabilities},
+        {"reply_msg", desc.reply_msg}};
+}
+
+inline void from_json(const nlohmann::json& j, NpuUrmaBootstrapDesc& desc) {
+    desc.protocol_version = j.value("protocol_version", 0u);
+    if (desc.protocol_version != 1) {
+        throw std::invalid_argument("unsupported NPU URMA bootstrap version");
+    }
+    desc.segment_name = j.value("segment_name", "");
+    desc.local_nic_path = j.value("local_nic_path", "");
+    desc.peer_nic_path = j.value("peer_nic_path", "");
+    desc.local_protocol = j.value("local_protocol", 0u);
+    desc.local_addr_type = j.value("local_addr_type", 0u);
+    desc.local_addr_hex = j.value("local_addr_hex", "");
+    desc.local_loc_type = j.value("local_loc_type", 0u);
+    desc.local_dev_phy_id = j.value("local_dev_phy_id", 0u);
+    desc.local_super_dev_id = j.value("local_super_dev_id", 0u);
+    desc.local_super_pod_idx = j.value("local_super_pod_idx", 0u);
+    desc.local_server_idx = j.value("local_server_idx", 0u);
+    desc.local_device_id = j.value("local_device_id", -1);
+    desc.listen_port = j.value("listen_port", 0u);
+    desc.role = j.value("role", 0u);
+    desc.channel_name = j.value("channel_name", "");
+    desc.channel_num = j.value("channel_num", 0u);
+    desc.notify_num = j.value("notify_num", 0u);
+    desc.exchange_all_mems = j.value("exchange_all_mems", true);
+    desc.endpoint_generation = j.value("endpoint_generation", uint64_t{0});
+    desc.segment_generation = j.value("segment_generation", uint64_t{0});
+    desc.capabilities = j.value("capabilities", std::vector<std::string>{});
+    desc.reply_msg = j.value("reply_msg", "");
+}
+
 struct XferDataDesc {
     uint64_t peer_mem_addr;
     size_t length;
@@ -144,6 +234,10 @@ using OnReceiveBootstrap =
 using OnReceiveUbBootstrap = std::function<int(const UbBootstrapDesc& request,
                                                UbBootstrapDesc& response)>;
 
+using OnReceiveNpuUrmaBootstrap =
+    std::function<int(const NpuUrmaBootstrapDesc& request,
+                      NpuUrmaBootstrapDesc& response)>;
+
 using OnNotify = std::function<int(const Notification&)>;
 
 class ControlClient {
@@ -168,6 +262,10 @@ class ControlClient {
     static Status bootstrapUb(const std::string& server_addr,
                               const UbBootstrapDesc& request,
                               UbBootstrapDesc& response);
+
+    static Status bootstrapNpuUrma(const std::string& server_addr,
+                                   const NpuUrmaBootstrapDesc& request,
+                                   NpuUrmaBootstrapDesc& response);
 
     static Status sendData(const std::string& server_addr,
                            uint64_t peer_mem_addr, void* local_mem_addr,
@@ -248,6 +346,12 @@ class ControlService {
         ub_bootstrap_callback_ = callback;
     }
 
+    void setBootstrapNpuUrmaCallback(
+        const OnReceiveNpuUrmaBootstrap& callback) {
+        std::lock_guard<std::mutex> lock(npu_urma_bootstrap_callback_mutex_);
+        npu_urma_bootstrap_callback_ = callback;
+    }
+
     void setNotifyCallback(const OnNotify& callback);
 
     Status start(uint16_t& port, bool ipv6_ = false, size_t threads = 1);
@@ -260,6 +364,9 @@ class ControlService {
                          std::string& response);
 
     void onBootstrapUb(const std::string_view& request, std::string& response);
+
+    void onBootstrapNpuUrma(const std::string_view& request,
+                            std::string& response);
 
     void onSendData(const std::string_view& request, std::string& response);
 
@@ -307,6 +414,9 @@ class ControlService {
 
     std::mutex ub_bootstrap_callback_mutex_;
     OnReceiveUbBootstrap ub_bootstrap_callback_;
+
+    std::mutex npu_urma_bootstrap_callback_mutex_;
+    OnReceiveNpuUrmaBootstrap npu_urma_bootstrap_callback_;
 
     std::mutex notify_cb_mutex_;
     std::condition_variable notify_cb_cv_;

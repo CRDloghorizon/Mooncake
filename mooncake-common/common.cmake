@@ -121,6 +121,22 @@ option(
 if(USE_UB_MOCK AND NOT USE_UB)
   message(FATAL_ERROR "USE_UB_MOCK requires USE_UB=ON")
 endif()
+option(USE_NPU_URMA "option for using NPU URMA (hcomm UB CTP) transport" OFF)
+option(
+  USE_NPU_URMA_MOCK
+  "test-only: build TENT NPU URMA with an in-process loopback hcomm adapter, enabled at runtime by MC_TENT_NPU_URMA_MOCK=1; never use in production builds"
+  OFF)
+if(USE_NPU_URMA_MOCK AND NOT USE_NPU_URMA)
+  message(FATAL_ERROR "USE_NPU_URMA_MOCK requires USE_NPU_URMA=ON")
+endif()
+# Point these at the hcomm installation to build the real adapter; without
+# them the transport compiles to an unavailable stub.
+set(HCOMM_INCLUDE_DIR
+    ""
+    CACHE PATH "hcomm public header directory (hcomm_res.h)")
+set(HCOMM_LIBRARY
+    ""
+    CACHE STRING "hcomm library to link for the real adapter")
 option(USE_SUNRISE
        "option for enabling gpu features for Sunrise GPU with Tang runtime" OFF)
 option(USE_ENFLAME
@@ -158,6 +174,11 @@ if(USE_UB)
   add_compile_definitions(USE_UB)
   message(STATUS "ub transport is enabled")
   include(${CMAKE_CURRENT_LIST_DIR}/FindUrma.cmake)
+endif()
+
+if(USE_NPU_URMA)
+  add_compile_definitions(USE_NPU_URMA)
+  message(STATUS "npu_urma transport is enabled")
 endif()
 
 if(USE_EFA)

@@ -47,6 +47,10 @@ class Topology {
         NIC_TCP = 1,
         NIC_UNKNOWN = 2,
         NIC_UB = 3,
+        // Appended to keep serialized topologies stable. NPU URMA (hcomm
+        // UB CTP) is a distinct link type and must never be selected as an
+        // RDMA verbs device or as a UB URMA device.
+        NIC_NPU_URMA = 4,
     };
     enum MemType {
         MEM_HOST,

@@ -33,6 +33,10 @@
 #ifdef USE_UB
 #include "tent/transport/ub/topology_attrs.h"
 #endif
+#ifdef USE_NPU_URMA
+#include "tent/transport/npu_urma/driver_probe.h"
+#include "tent/transport/npu_urma/topology_attrs.h"
+#endif
 
 namespace mooncake {
 namespace tent {
@@ -173,6 +177,42 @@ Status Topology::discover(const std::vector<Platform*>& platforms) {
             }
         } else {
             LOG(WARNING) << "Unable to initialize optional UB discovery: "
+                         << status.ToString();
+        }
+    }
+#endif
+#ifdef USE_NPU_URMA
+    // NPU URMA discovery is driver-backed: hcomm needs a caller-supplied
+    // EndpointDesc, so driver_probe reads the EIDs from DCMI and the host
+    // port groups from urma_admin. One topology NIC is emitted per UB CTP
+    // edge; a missing driver symbol only skips that edge.
+    {
+        npu_urma::ProbeOptions options;
+        std::vector<npu_urma::DiscoveredEndpoint> endpoints;
+        npu_urma::ProbeReport report;
+        auto status =
+            npu_urma::ProbeEndpoints(options, endpoints, &report);
+        if (status.ok()) {
+            for (size_t index = 0; index < endpoints.size(); ++index) {
+                const auto& device = endpoints[index];
+                const NicID nic_id = static_cast<NicID>(nic_list_.size());
+                NicEntry nic{.name = device.topology_name,
+                             .pci_bus_id = std::string{},
+                             .type = NIC_NPU_URMA,
+                             // The NUMA node of a UB device is not exposed by
+                             // the driver APIs used here; rank it last.
+                             .numa_node = -1};
+                npu_urma::encodeTopologyDeviceAttributes(
+                    device, static_cast<int>(index), nic.device_attrs);
+                nic_list_.push_back(std::move(nic));
+
+                for (auto& memory : mem_list_) {
+                    memory.device_list[DevicePriorityRanks - 1].push_back(
+                        nic_id);
+                }
+            }
+        } else {
+            LOG(WARNING) << "Unable to discover optional NPU URMA endpoints: "
                          << status.ToString();
         }
     }

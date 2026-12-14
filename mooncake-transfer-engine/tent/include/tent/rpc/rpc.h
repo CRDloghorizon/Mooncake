@@ -51,6 +51,8 @@ enum RpcFuncID {
     BootstrapUb,
     SendDataV2,
     RecvDataV2,
+    // Appended to preserve the numeric values of the existing RPCs.
+    BootstrapNpuUrma,
 };
 
 class ClientPool;

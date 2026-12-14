@@ -1,0 +1,587 @@
+// Copyright 2026 KVCache.AI
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "tent/transport/npu_urma/hcomm_adapter.h"
+
+#include <glog/logging.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#ifdef TENT_HAS_REAL_HCOMM
+#include "hcomm_channel.h"
+#include "hcomm_primitives.h"
+#include "hcomm_res.h"
+#endif
+
+#ifdef TENT_NPU_URMA_MOCK_ADAPTER
+#include "loopback_hcomm_adapter.h"
+#endif
+
+namespace mooncake {
+namespace tent {
+namespace npu_urma {
+namespace {
+
+// HcommResult values. hcomm passes HcclResult through for everything that is
+// not one of its own codes, so the adapter maps a small, documented subset and
+// treats the rest as an internal error.
+constexpr int32_t kHcommOk = 0;
+constexpr int32_t kHcommPara = 1;
+constexpr int32_t kHcommPtr = 2;
+constexpr int32_t kHcommMemory = 3;
+constexpr int32_t kHcommNotSupport = 5;
+constexpr int32_t kHcommNotFound = 6;
+constexpr int32_t kHcclUnavail = 7;
+constexpr int32_t kHcclTimeout = 9;
+constexpr int32_t kHcclAgain = 20;
+constexpr int32_t kHcclSuspending = 22;
+
+// Status::TooManyRequests means "retry later"; Status::TimedOut means "no
+// drain guarantee". Neither may release buffers or dequeue tokens.
+Status mapError(const char* what, int32_t rc) {
+    std::string message =
+        std::string(what) + " failed, rc=" + std::to_string(rc) + LOC_MARK;
+    switch (rc) {
+        case kHcommPara:
+        case kHcommPtr:
+            return Status::InvalidArgument(message);
+        case kHcommMemory:
+            return Status::InternalError(message);
+        case kHcommNotSupport:
+            return Status::NotImplemented(message);
+        case kHcommNotFound:
+        case kHcclUnavail:
+            return Status::DeviceNotFound(message);
+        case kHcclAgain:
+            return Status::TooManyRequests(message);
+        case kHcclTimeout:
+        case kHcclSuspending:
+            return Status::TimedOut(message);
+        default:
+            return Status::InternalError(message);
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Unavailable adapter: used when the build has neither a real hcomm nor the
+// loopback adapter. Every operational method reports NotImplemented so a
+// misconfigured build fails loudly instead of silently doing nothing.
+// ---------------------------------------------------------------------------
+class UnavailableHcommAdapter final : public HcommAdapter {
+   public:
+    [[nodiscard]] bool available() const noexcept override { return false; }
+
+    Status initialize() override {
+        return Status::NotImplemented(
+            "hcomm is not available in this build" LOC_MARK);
+    }
+    Status shutdown() override { return Status::OK(); }
+
+    Status openEndpoint(const EndpointSpec&, ContextPtr&) override {
+        return Status::NotImplemented(
+            "hcomm is not available in this build" LOC_MARK);
+    }
+    Status closeEndpoint(ContextPtr& context) override {
+        context.reset();
+        return Status::OK();
+    }
+    Status listenPort(const ContextPtr&, uint16_t&) override {
+        return Status::NotImplemented(
+            "hcomm is not available in this build" LOC_MARK);
+    }
+    Status limits(const ContextPtr&, Limits&) override {
+        return Status::NotImplemented(
+            "hcomm is not available in this build" LOC_MARK);
+    }
+    Status registerMemory(const ContextPtr&, uint64_t, uint64_t, bool,
+                          const std::string&, MemHandlePtr&) override {
+        return Status::NotImplemented(
+            "hcomm is not available in this build" LOC_MARK);
+    }
+    Status unregisterMemory(MemHandlePtr& handle) override {
+        handle.reset();
+        return Status::OK();
+    }
+    Status createChannels(const ContextPtr&, const std::vector<ChannelSpec>&,
+                          std::vector<ChannelPtr>&) override {
+        return Status::NotImplemented(
+            "hcomm is not available in this build" LOC_MARK);
+    }
+    Status driveChannels(const std::vector<ChannelPtr>&,
+                         std::vector<ChannelStatus>&) override {
+        return Status::NotImplemented(
+            "hcomm is not available in this build" LOC_MARK);
+    }
+    Status destroyChannels(std::vector<ChannelPtr>& channels) override {
+        channels.clear();
+        return Status::OK();
+    }
+    Status post(const ChannelPtr&, const std::vector<Xfer>&,
+                size_t& posted) override {
+        posted = 0;
+        return Status::NotImplemented(
+            "hcomm is not available in this build" LOC_MARK);
+    }
+    Status poll(const ChannelPtr&, std::vector<Completed>&) override {
+        return Status::NotImplemented(
+            "hcomm is not available in this build" LOC_MARK);
+    }
+    Status fence(const ChannelPtr&) override {
+        return Status::NotImplemented(
+            "hcomm is not available in this build" LOC_MARK);
+    }
+};
+
+#ifdef TENT_HAS_REAL_HCOMM
+
+namespace {
+
+// hcomm ChannelHandle is a plain value type, so the adapter owns the
+// lifetime table: the token FIFO lives with the handle and a failed destroy
+// keeps the entry alive for a later retry.
+class RealContext final : public Context {
+   public:
+    RealContext(EndpointHandle handle, const EndpointDesc& desc)
+        : handle_(handle), desc_(desc) {}
+
+    [[nodiscard]] bool valid() const noexcept override {
+        return handle_ != nullptr;
+    }
+    [[nodiscard]] uint16_t listenPort() const noexcept override {
+        return port_;
+    }
+
+    [[nodiscard]] EndpointHandle handle() const noexcept { return handle_; }
+    [[nodiscard]] const EndpointDesc& desc() const noexcept { return desc_; }
+    void setListenPort(uint16_t port) noexcept { port_ = port; }
+
+   private:
+    EndpointHandle handle_{nullptr};
+    EndpointDesc desc_{};
+    uint16_t port_{0};
+};
+
+class RealChannel final : public Channel {
+   public:
+    explicit RealChannel(ChannelHandle handle) : handle_(handle) {}
+
+    [[nodiscard]] bool valid() const noexcept override { return handle_ != 0; }
+    [[nodiscard]] uint64_t id() const noexcept override {
+        return static_cast<uint64_t>(handle_);
+    }
+
+    [[nodiscard]] ChannelHandle handle() const noexcept { return handle_; }
+    [[nodiscard]] std::mutex& mutex() noexcept { return mutex_; }
+    [[nodiscard]] std::deque<uint64_t>& tokens() noexcept { return tokens_; }
+
+   private:
+    ChannelHandle handle_{0};
+    std::mutex mutex_;
+    // Submission order is the only completion order hcomm can express.
+    std::deque<uint64_t> tokens_;
+};
+
+class RealMemHandle final : public MemHandle {
+   public:
+    RealMemHandle(EndpointHandle owner, HcommMemHandle handle, uint64_t address,
+                  uint64_t length)
+        : owner_(owner), handle_(handle), address_(address), length_(length) {}
+
+    [[nodiscard]] bool valid() const noexcept override {
+        return handle_ != nullptr;
+    }
+    [[nodiscard]] uint64_t address() const noexcept override {
+        return address_;
+    }
+    [[nodiscard]] uint64_t length() const noexcept override { return length_; }
+
+    [[nodiscard]] EndpointHandle owner() const noexcept { return owner_; }
+    [[nodiscard]] HcommMemHandle handle() const noexcept { return handle_; }
+
+   private:
+    EndpointHandle owner_{nullptr};
+    HcommMemHandle handle_{nullptr};
+    uint64_t address_{0};
+    uint64_t length_{0};
+};
+
+void fillEndpointDesc(const EndpointSpec& spec, EndpointDesc& desc) {
+    desc.protocol = static_cast<CommProtocol>(spec.protocol);
+    desc.commAddr.type = static_cast<CommAddrType>(spec.addr_type);
+    if (spec.addr_type == kAddrTypeEid) {
+        std::memcpy(desc.commAddr.eid, spec.addr, sizeof(desc.commAddr.eid));
+    }
+    desc.loc.locType = static_cast<EndpointLocType>(spec.loc_type);
+    if (spec.loc_type == kLocTypeDevice) {
+        desc.loc.device.devPhyId = spec.dev_phy_id;
+        desc.loc.device.superDevId = spec.super_dev_id;
+        desc.loc.device.serverIdx = spec.server_idx;
+        desc.loc.device.superPodIdx = spec.super_pod_idx;
+    }
+    // loc.host.id is never read by hcomm's endpoint, channel or memory code,
+    // so it is left at the value EndpointDescInit produced.
+}
+
+class RealHcommAdapter final : public HcommAdapter {
+   public:
+    [[nodiscard]] bool available() const noexcept override { return true; }
+
+    Status initialize() override {
+        std::lock_guard<std::mutex> lock(runtime_mutex_);
+        ++runtime_refcount_;
+        return Status::OK();
+    }
+
+    Status shutdown() override {
+        std::lock_guard<std::mutex> lock(runtime_mutex_);
+        if (runtime_refcount_ == 0) {
+            return Status::InternalError(
+                "hcomm runtime reference count underflow" LOC_MARK);
+        }
+        --runtime_refcount_;
+        return Status::OK();
+    }
+
+    Status openEndpoint(const EndpointSpec& spec,
+                        ContextPtr& context) override {
+        EndpointDesc desc{};
+        if (EndpointDescInit(&desc, 1) != kHcommOk) {
+            return Status::InternalError("EndpointDescInit failed" LOC_MARK);
+        }
+        fillEndpointDesc(spec, desc);
+
+        EndpointHandle handle = nullptr;
+        const int32_t rc = HcommEndpointCreate(&desc, &handle);
+        if (rc != kHcommOk || handle == nullptr) {
+            return mapError("HcommEndpointCreate", rc);
+        }
+        context = std::make_shared<RealContext>(handle, desc);
+        return Status::OK();
+    }
+
+    Status closeEndpoint(ContextPtr& context) override {
+        if (!context) return Status::OK();
+        auto* real = dynamic_cast<RealContext*>(context.get());
+        if (real == nullptr || !real->valid()) {
+            context.reset();
+            return Status::OK();
+        }
+        const int32_t rc = HcommEndpointDestroy(real->handle());
+        if (rc != kHcommOk) {
+            // Keep the handle: a later retry may still succeed, and dropping
+            // it would let the destructor release an unfenced endpoint.
+            return mapError("HcommEndpointDestroy", rc);
+        }
+        context.reset();
+        return Status::OK();
+    }
+
+    Status listenPort(const ContextPtr& context, uint16_t& port) override {
+        auto* real = dynamic_cast<RealContext*>(context.get());
+        if (real == nullptr || !real->valid()) {
+            return Status::InvalidArgument("invalid endpoint" LOC_MARK);
+        }
+        uint32_t native_port = 0;
+        const int32_t rc = HcommEndpointGetListenPort(real->handle(),
+                                                      &native_port);
+        if (rc != kHcommOk) return mapError("HcommEndpointGetListenPort", rc);
+        real->setListenPort(static_cast<uint16_t>(native_port));
+        port = static_cast<uint16_t>(native_port);
+        return Status::OK();
+    }
+
+    Status limits(const ContextPtr& context, Limits& limits) override {
+        auto* real = dynamic_cast<RealContext*>(context.get());
+        if (real == nullptr || !real->valid()) {
+            return Status::InvalidArgument("invalid endpoint" LOC_MARK);
+        }
+        // The public API exposes no device limits, and the host CPU URMA
+        // channel already slices every work request by the device limits, so
+        // the adapter reports "not reported" and never splits.
+        limits.max_write_size = 0;
+        limits.max_read_size = 0;
+        return Status::OK();
+    }
+
+    Status registerMemory(const ContextPtr& context, uint64_t address,
+                          uint64_t length, bool device_memory,
+                          const std::string& tag,
+                          MemHandlePtr& handle) override {
+        auto* real = dynamic_cast<RealContext*>(context.get());
+        if (real == nullptr || !real->valid()) {
+            return Status::InvalidArgument("invalid endpoint" LOC_MARK);
+        }
+        if (address == 0 || length == 0) {
+            return Status::InvalidArgument(
+                "memory registration needs a non-empty range" LOC_MARK);
+        }
+        CommMem mem{};
+        mem.type = device_memory ? COMM_MEM_TYPE_DEVICE : COMM_MEM_TYPE_HOST;
+        mem.addr = reinterpret_cast<void*>(address);
+        mem.size = length;
+
+        HcommMemHandle native = nullptr;
+        const int32_t rc =
+            HcommMemReg(real->handle(), tag.c_str(), &mem, &native);
+        if (rc != kHcommOk || native == nullptr) {
+            return mapError("HcommMemReg", rc);
+        }
+        handle = std::make_shared<RealMemHandle>(real->handle(), native,
+                                                 address, length);
+        return Status::OK();
+    }
+
+    Status unregisterMemory(MemHandlePtr& handle) override {
+        if (!handle) return Status::OK();
+        auto* real = dynamic_cast<RealMemHandle*>(handle.get());
+        if (real == nullptr || !real->valid()) {
+            handle.reset();
+            return Status::OK();
+        }
+        const int32_t rc = HcommMemUnreg(real->owner(), real->handle());
+        if (rc != kHcommOk) return mapError("HcommMemUnreg", rc);
+        handle.reset();
+        return Status::OK();
+    }
+
+    Status createChannels(const ContextPtr& context,
+                          const std::vector<ChannelSpec>& specs,
+                          std::vector<ChannelPtr>& channels) override {
+        auto* real = dynamic_cast<RealContext*>(context.get());
+        if (real == nullptr || !real->valid()) {
+            return Status::InvalidArgument("invalid endpoint" LOC_MARK);
+        }
+        if (specs.empty()) {
+            return Status::InvalidArgument("no channel spec" LOC_MARK);
+        }
+
+        std::vector<HcommChannelDesc> descs(specs.size());
+        if (HcommChannelDescInit(descs.data(),
+                                 static_cast<uint32_t>(descs.size())) !=
+            kHcommOk) {
+            return Status::InternalError("HcommChannelDescInit failed" LOC_MARK);
+        }
+        for (size_t i = 0; i < specs.size(); ++i) {
+            const ChannelSpec& spec = specs[i];
+            if (spec.name.empty()) {
+                return Status::InvalidArgument(
+                    "channelName must not be empty" LOC_MARK);
+            }
+            fillEndpointDesc(spec.remote, descs[i].remoteEndpoint);
+            descs[i].role = static_cast<HcommSocketRole>(spec.role);
+            descs[i].port = spec.port;
+            // The built-in host CPU URMA channel cannot take memory handles
+            // from the descriptor and builds no notify.
+            descs[i].exchangeAllMems = true;
+            descs[i].notifyNum = 0;
+            descs[i].ubAttr.sqDepth = spec.sq_depth;
+            descs[i].ubAttr.scqDepth = spec.scq_depth;
+            descs[i].qos = spec.qos;
+            // channelName is only read during the synchronous create call.
+            descs[i].channelName = spec.name.c_str();
+        }
+
+        std::vector<ChannelHandle> handles(specs.size(), 0);
+        const int32_t rc = HcommChannelCreate(
+            real->handle(), COMM_ENGINE_CPU, descs.data(),
+            static_cast<uint32_t>(descs.size()), handles.data());
+        if (rc != kHcommOk) {
+            // A failed create may still have produced some channels; adopt
+            // them so the caller can destroy exactly what exists.
+            for (ChannelHandle handle : handles) {
+                if (handle != 0) {
+                    channels.push_back(std::make_shared<RealChannel>(handle));
+                }
+            }
+            return mapError("HcommChannelCreate", rc);
+        }
+        channels.reserve(channels.size() + handles.size());
+        for (ChannelHandle handle : handles) {
+            if (handle == 0) {
+                return Status::InternalError(
+                    "HcommChannelCreate returned a null channel" LOC_MARK);
+            }
+            channels.push_back(std::make_shared<RealChannel>(handle));
+        }
+        return Status::OK();
+    }
+
+    Status driveChannels(const std::vector<ChannelPtr>& channels,
+                         std::vector<ChannelStatus>& statuses) override {
+        statuses.assign(channels.size(), ChannelStatus{});
+        if (channels.empty()) return Status::OK();
+
+        std::vector<ChannelHandle> handles;
+        handles.reserve(channels.size());
+        for (const auto& channel : channels) {
+            auto* real = dynamic_cast<RealChannel*>(channel.get());
+            if (real == nullptr || !real->valid()) {
+                return Status::InvalidArgument("invalid channel" LOC_MARK);
+            }
+            handles.push_back(real->handle());
+        }
+
+        std::vector<int32_t> native(handles.size(), 0);
+        const int32_t rc = HcommChannelGetStatus(
+            handles.data(), static_cast<uint32_t>(handles.size()),
+            native.data());
+        if (rc != kHcommOk) return mapError("HcommChannelGetStatus", rc);
+
+        for (size_t i = 0; i < native.size(); ++i) {
+            statuses[i].native = native[i];
+            statuses[i].ready = native[i] == 0;
+            statuses[i].connecting = native[i] == 1;
+            // Anything at or above FAILED_INTERNAL is a handshake failure.
+            statuses[i].failed = native[i] >= 2;
+        }
+        return Status::OK();
+    }
+
+    Status destroyChannels(std::vector<ChannelPtr>& channels) override {
+        Status first_error = Status::OK();
+        std::vector<ChannelPtr> remaining;
+        for (auto& channel : channels) {
+            auto* real = dynamic_cast<RealChannel*>(channel.get());
+            if (real == nullptr || !real->valid()) {
+                channel.reset();
+                continue;
+            }
+            ChannelHandle handle = real->handle();
+            const int32_t rc = HcommChannelDestroy(&handle, 1);
+            if (rc != kHcommOk) {
+                if (first_error.ok()) {
+                    first_error = mapError("HcommChannelDestroy", rc);
+                }
+                // Keep the handle so a retry can destroy it later.
+                remaining.push_back(std::move(channel));
+                continue;
+            }
+            channel.reset();
+        }
+        channels = std::move(remaining);
+        return first_error;
+    }
+
+    Status post(const ChannelPtr& channel, const std::vector<Xfer>& xfers,
+                size_t& posted) override {
+        posted = 0;
+        auto* real = dynamic_cast<RealChannel*>(channel.get());
+        if (real == nullptr || !real->valid()) {
+            return Status::InvalidArgument("invalid channel" LOC_MARK);
+        }
+        // Validate before crossing the native boundary so a malformed batch
+        // never leaves a partially posted prefix behind.
+        for (const auto& xfer : xfers) {
+            if (xfer.token == 0 || xfer.length == 0 ||
+                xfer.local_addr == 0 || xfer.remote_addr == 0) {
+                return Status::InvalidArgument(
+                    "xfer needs non-zero token, length and addresses" LOC_MARK);
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(real->mutex());
+        for (const auto& xfer : xfers) {
+            int32_t rc = 0;
+            if (xfer.op == Op::kWrite) {
+                rc = HcommWriteNbiOnThread(
+                    0, real->handle(),
+                    reinterpret_cast<void*>(xfer.remote_addr),
+                    reinterpret_cast<const void*>(xfer.local_addr),
+                    xfer.length);
+            } else {
+                rc = HcommReadNbiOnThread(
+                    0, real->handle(),
+                    reinterpret_cast<void*>(xfer.local_addr),
+                    reinterpret_cast<const void*>(xfer.remote_addr),
+                    xfer.length);
+            }
+            if (rc != kHcommOk) {
+                // `posted` is the accepted prefix; those transfers must still
+                // be completed through poll().
+                return mapError("HcommWriteNbiOnThread/HcommReadNbiOnThread",
+                                rc);
+            }
+            ++posted;
+            real->tokens().push_back(xfer.token);
+        }
+        return Status::OK();
+    }
+
+    Status poll(const ChannelPtr& channel,
+                std::vector<Completed>& completed) override {
+        auto* real = dynamic_cast<RealChannel*>(channel.get());
+        if (real == nullptr || !real->valid()) {
+            return Status::InvalidArgument("invalid channel" LOC_MARK);
+        }
+        const int32_t rc = HcommChannelDrainOnThread(0, real->handle());
+        if (rc != kHcommOk) {
+            // No drain guarantee: tokens stay queued and buffers must not be
+            // released.
+            return mapError("HcommChannelDrainOnThread", rc);
+        }
+        std::lock_guard<std::mutex> lock(real->mutex());
+        for (uint64_t token : real->tokens()) {
+            completed.push_back(Completed{token, kHcommOk});
+        }
+        real->tokens().clear();
+        return Status::OK();
+    }
+
+    Status fence(const ChannelPtr& channel) override {
+        auto* real = dynamic_cast<RealChannel*>(channel.get());
+        if (real == nullptr || !real->valid()) {
+            return Status::InvalidArgument("invalid channel" LOC_MARK);
+        }
+        const int32_t rc = HcommChannelFenceOnThread(0, real->handle());
+        if (rc != kHcommOk) return mapError("HcommChannelFenceOnThread", rc);
+        return Status::OK();
+    }
+
+   private:
+    std::mutex runtime_mutex_;
+    size_t runtime_refcount_{0};
+};
+
+}  // namespace
+
+#endif  // TENT_HAS_REAL_HCOMM
+
+std::shared_ptr<HcommAdapter> createDefaultHcommAdapter() {
+#ifdef TENT_NPU_URMA_MOCK_ADAPTER
+    {
+        const char* mock = std::getenv("MC_TENT_NPU_URMA_MOCK");
+        if (mock != nullptr && mock[0] != '\0' && std::strcmp(mock, "0") != 0) {
+            LOG(INFO) << "NPU URMA transport uses the loopback hcomm adapter";
+            return createLoopbackHcommAdapter();
+        }
+    }
+#endif
+#ifdef TENT_HAS_REAL_HCOMM
+    return std::make_shared<RealHcommAdapter>();
+#else
+    return std::make_shared<UnavailableHcommAdapter>();
+#endif
+}
+
+}  // namespace npu_urma
+}  // namespace tent
+}  // namespace mooncake
