@@ -443,7 +443,15 @@ Status probeDeviceEdges(const DriverSymbols& symbols,
 Status probeHostEdges(const ProbeOptions& options,
                       std::vector<DiscoveredEndpoint>& endpoints,
                       ProbeReport* report) {
-    std::string output = readCommandOutput("/usr/local/sbin/urma_admin show");
+    // urma_admin ships in either /usr/local/sbin or /usr/local/bin
+    // depending on the installation; fall back to PATH last.
+    std::string output;
+    for (const char* candidate :
+         {"/usr/local/sbin/urma_admin", "/usr/local/bin/urma_admin",
+          "/usr/sbin/urma_admin", "/usr/bin/urma_admin"}) {
+        output = readCommandOutput(std::string(candidate) + " show 2>/dev/null");
+        if (!output.empty()) break;
+    }
     if (output.empty()) {
         output = readCommandOutput("urma_admin show 2>/dev/null");
     }
