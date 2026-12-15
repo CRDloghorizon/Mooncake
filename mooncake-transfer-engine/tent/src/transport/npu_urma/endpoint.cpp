@@ -209,6 +209,19 @@ Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
     remote.super_pod_idx = peer.local_super_pod_idx;
     remote.server_idx = peer.local_server_idx;
 
+    // hcomm cannot build a channel from an endpoint to itself: the first
+    // hardware run failed on a same-card, same-EID self-loopback. Reject it
+    // up front instead of creating channels that never become ready.
+    const EndpointSpec local_spec = context_->device().spec();
+    if (peer.local_addr_hex == EidToHex(local_spec.addr) &&
+        peer.local_addr_type == local_spec.addr_type &&
+        peer.local_loc_type == local_spec.loc_type &&
+        (local_spec.loc_type != kLocTypeDevice ||
+         peer.local_dev_phy_id == local_spec.dev_phy_id)) {
+        return failLocked(Status::InvalidArgument(
+            "hcomm does not support a channel from an endpoint to itself" LOC_MARK));
+    }
+
     std::vector<ChannelSpec> specs;
     specs.reserve(channel_count_);
     for (uint32_t i = 0; i < channel_count_; ++i) {
