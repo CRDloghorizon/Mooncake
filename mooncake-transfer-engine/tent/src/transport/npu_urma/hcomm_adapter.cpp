@@ -487,6 +487,13 @@ class RealHcommAdapter final : public HcommAdapter {
             channels.push_back(
                 std::make_shared<RealChannel>(handles[i], threads[i]));
         }
+        LOG(INFO) << "NPU URMA channels created: engine="
+                  << (engine == COMM_ENGINE_AICPU_TS ? "AICPU_TS" : "CPU")
+                  << " endpoint_placement="
+                  << (real->desc().loc.locType == ENDPOINT_LOC_TYPE_DEVICE
+                          ? "device"
+                          : "host")
+                  << " channels=" << handles.size();
         return Status::OK();
     }
 

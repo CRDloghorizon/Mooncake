@@ -245,6 +245,22 @@ Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
             "hcomm does not support a channel from an endpoint to itself" LOC_MARK));
     }
 
+    // One line per endpoint incarnation: which edge was matched, on which
+    // NIC, in which role. Path selection is otherwise invisible on hardware.
+    LOG(INFO) << "NPU URMA path selected: local_nic="
+              << context_->device().topology_name
+              << " placement=" << (local_key.device_placement ? "device"
+                                                              : "host")
+              << " comm_id=" << local_key.comm_id
+              << " dst_eid=" << local_key.dst_eid
+              << " peer_nic=" << key_.peer_nic_path
+              << " peer_placement="
+              << (remote_key.device_placement ? "device" : "host")
+              << " peer_comm_id=" << remote_key.comm_id
+              << " peer_dst_eid=" << remote_key.dst_eid
+              << " role=" << (role_ == kRoleServer ? "server" : "client")
+              << " channels=" << channel_count_;
+
     std::vector<ChannelSpec> specs;
     specs.reserve(channel_count_);
     for (uint32_t i = 0; i < channel_count_; ++i) {
