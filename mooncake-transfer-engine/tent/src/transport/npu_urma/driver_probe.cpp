@@ -20,11 +20,16 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <initializer_list>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include "tent/thirdparty/nlohmann/json.h"
 
 namespace mooncake {
 namespace tent {
@@ -45,6 +50,52 @@ constexpr uint32_t kDcmiSubCmdSpodInfo = 1;
 constexpr uint32_t kDsmiMainCmdUb = 62;
 constexpr uint32_t kDsmiSubCmdUrmaName = 3;
 constexpr size_t kUrmaNameCap = 64;
+
+// Driver topology directory and the link vocabulary of its files.
+constexpr const char* kDefaultTopoDir = "/usr/local/Ascend/driver/topo/950";
+constexpr const char* kLinkTypePeer2Peer = "PEER2PEER";
+constexpr const char* kTopoType1DMesh = "1DMESH";
+constexpr const char* kTopoTypeClos = "CLOS";
+
+// Mesh port bounds, as encoded in EID byte 6.
+constexpr int32_t kPortMaxValue = 8;
+constexpr int32_t kTopoDieIdMax = 1;
+
+// 16-card fullmesh: the topology names peers by topo id, not by device id.
+constexpr const char* kNpuDstEidPrefix = "npu:";
+constexpr size_t kNpuDstEidPrefixLen = 4;
+constexpr int32_t kFm16LogicIdMax = 7;
+constexpr int32_t kFm16HighGroupOffset = 8;
+constexpr int32_t kFm16TopoIdMax = kFm16LogicIdMax + kFm16HighGroupOffset;
+
+// Mainboard ids of the product forms that ship a topology file.
+constexpr uint32_t kMainboardIdPod1 = 0x3;
+constexpr uint32_t kMainboardIdPod2 = 0x5;
+constexpr uint32_t kMainboardIdPod3 = 0x7;
+constexpr uint32_t kMainboardIdPc16a = 0x2D;
+constexpr uint32_t kMainboardIdPc16b = 0x2F;
+constexpr uint32_t kMainboardIdSp1 = 0x44;
+constexpr uint32_t kMainboardIdSp2 = 0x46;
+constexpr uint32_t kMainboardIdSp3 = 0x48;
+constexpr uint32_t kMainboardIdServerMin1 = 0x21;
+constexpr uint32_t kMainboardIdServerMax1 = 0x2B;
+constexpr uint32_t kMainboardIdServerMin2 = 0x40;
+constexpr uint32_t kMainboardIdServerMax2 = 0x42;
+// Only these server ids switch file on super_pod_type.
+constexpr uint32_t kMainboardIdServerType1 = 0x23;
+constexpr uint32_t kMainboardIdServer8Pmesh = 0x25;
+constexpr uint32_t kMainboardIdServer8PmeshUboe = 0x27;
+constexpr uint32_t kMainboardIdServer8PmeshNosp = 0x29;
+constexpr uint32_t kMainboardIdServer8PmeshNospUboe = 0x2B;
+constexpr uint32_t kSuperPodTypeServer16Fm = 3;
+
+constexpr const char* kTopoFileAtlas950 = "atlas_950_1.json";
+constexpr const char* kTopoFileAtlas950Pc16 = "atlas_950_2.json";
+constexpr const char* kTopoFileAtlas850 = "atlas_850_1.json";
+constexpr const char* kTopoFileAtlas8502 = "atlas_850_2.json";
+constexpr const char* kTopoFileSp1 = "atlas_850_3.json";
+constexpr const char* kTopoFileSp2 = "atlas_550EL_100.json";
+constexpr const char* kTopoFileSp3 = "atlas_550EL_200.json";
 
 // Super pod information as reported by DCMI. The field order and width must
 // match the driver; a short or unexpected block only degrades the fields.
@@ -271,6 +322,11 @@ void appendWarning(ProbeReport* report, std::string warning) {
     if (report != nullptr) report->warnings.push_back(std::move(warning));
 }
 
+bool fileExists(const std::string& path) {
+    std::ifstream file(path);
+    return file.is_open();
+}
+
 // Reads the UB device name of one driver logic id. A failure only removes a
 // diagnostic field, so it never skips the edge.
 std::string readUbDeviceName(const DriverSymbols& symbols, int32_t logic_id) {
@@ -285,8 +341,24 @@ std::string readUbDeviceName(const DriverSymbols& symbols, int32_t logic_id) {
     return std::string(name);
 }
 
+// Everything discovery reads about one visible device.
+struct DeviceRecord {
+    int32_t user_id{-1};
+    int32_t logic_id{-1};
+    int32_t phy_id{-1};
+    // DCMI device id, which is the driver logic id.
+    unsigned int dcmi_dev_id{0};
+    std::string ub_device_name;
+    std::vector<std::string> eid_hex_list;  // every non-zero EID
+    std::map<std::string, uint32_t> eid_index_by_hex;
+    int64_t super_pod_id{-1};
+    int64_t server_index{-1};
+    int64_t mainboard_id{-1};
+    uint32_t super_pod_type{0};
+};
+
 void readSpodInfo(const DriverSymbols& symbols, unsigned int dev_id,
-                  DiscoveredEndpoint& endpoint, ProbeReport* report) {
+                  DeviceRecord& record, ProbeReport* report) {
     if (symbols.dcmi.device_info == nullptr) return;
     std::array<uint8_t, kSpodInfoBufferBytes> buffer{};
     unsigned int size = static_cast<unsigned int>(buffer.size());
@@ -301,23 +373,59 @@ void readSpodInfo(const DriverSymbols& symbols, unsigned int dev_id,
     }
     DcmiSpodInfo info{};
     std::memcpy(&info, buffer.data(), sizeof(info));
-    endpoint.super_pod_id = static_cast<int64_t>(info.super_pod_id);
-    endpoint.server_id = static_cast<int64_t>(info.server_index);
+    record.super_pod_id = static_cast<int64_t>(info.super_pod_id);
+    record.server_index = static_cast<int64_t>(info.server_index);
+    record.super_pod_type = info.super_pod_type;
 }
 
 void readMainboardId(const DriverSymbols& symbols, unsigned int dev_id,
-                     DiscoveredEndpoint& endpoint) {
+                     DeviceRecord& record) {
     if (symbols.dcmi.mainboard_id == nullptr) return;
     unsigned int mainboard = 0;
     if (symbols.dcmi.mainboard_id(dev_id, &mainboard) == 0) {
-        endpoint.mainboard_id = static_cast<int64_t>(mainboard);
+        record.mainboard_id = static_cast<int64_t>(mainboard);
     }
 }
 
-Status probeDeviceEdges(const DriverSymbols& symbols,
-                        const ProbeOptions& options,
-                        std::vector<DiscoveredEndpoint>& endpoints,
-                        ProbeReport* report) {
+void readEidList(const DriverSymbols& symbols, unsigned int dev_id,
+                 DeviceRecord& record, ProbeReport* report) {
+    unsigned int urma_device_count = 0;
+    if (symbols.dcmi.urma_device_cnt == nullptr ||
+        symbols.dcmi.urma_device_cnt(dev_id, &urma_device_count) != 0) {
+        appendWarning(report, "URMA device count unavailable for dev " +
+                                  std::to_string(dev_id));
+        return;
+    }
+    urma_device_count =
+        std::min<unsigned int>(urma_device_count, kMaxUrmaDevicesPerNpu);
+
+    for (unsigned int index = 0; index < urma_device_count; ++index) {
+        std::array<DcmiUrmaEidInfo, kMaxEidPerUrmaDevice> eids{};
+        unsigned int eid_count = static_cast<unsigned int>(eids.size());
+        if (symbols.dcmi.eid_list == nullptr ||
+            symbols.dcmi.eid_list(dev_id, index, eids.data(), &eid_count) !=
+                0) {
+            appendWarning(report, "EID list unavailable for dev " +
+                                      std::to_string(dev_id) +
+                                      " urma index " + std::to_string(index));
+            continue;
+        }
+        eid_count = std::min<unsigned int>(eid_count, eids.size());
+
+        for (unsigned int e = 0; e < eid_count; ++e) {
+            const DcmiUrmaEidInfo& entry = eids[e];
+            if (isAllZero(entry.eid.raw, kEidBytes)) continue;
+            const std::string hex = EidToHex(entry.eid.raw);
+            record.eid_hex_list.push_back(hex);
+            record.eid_index_by_hex.emplace(hex, entry.eid_index);
+        }
+    }
+}
+
+// Reads every device this process can see. A device that cannot be resolved
+// is skipped with a warning; an empty result is an error.
+Status collectDevices(const DriverSymbols& symbols, ProbeReport* report,
+                      std::vector<DeviceRecord>& records) {
     if (symbols.acl.get_device_count == nullptr) {
         return Status::DeviceNotFound(
             "ACL runtime symbols are unavailable" LOC_MARK);
@@ -339,102 +447,189 @@ Status probeDeviceEdges(const DriverSymbols& symbols,
     }
 
     for (uint32_t user_id = 0; user_id < device_count; ++user_id) {
-        int32_t logic_id = -1;
-        int32_t phy_id = -1;
-        if (symbols.acl.user_to_logic != nullptr) {
-            if (symbols.acl.user_to_logic(static_cast<int32_t>(user_id),
-                                          &logic_id) != 0) {
-                logic_id = -1;
-            }
+        DeviceRecord record;
+        record.user_id = static_cast<int32_t>(user_id);
+        if (symbols.acl.user_to_logic != nullptr &&
+            symbols.acl.user_to_logic(static_cast<int32_t>(user_id),
+                                      &record.logic_id) != 0) {
+            record.logic_id = -1;
         }
-        if (symbols.acl.user_to_phy != nullptr) {
-            // Primary symbol maps a user id; the fallback maps a logic id, so
-            // only the primary may be called with the user id.
-            if (symbols.acl.user_to_phy(static_cast<int32_t>(user_id),
-                                        &phy_id) != 0) {
-                phy_id = -1;
-            }
+        if (symbols.acl.user_to_phy != nullptr &&
+            symbols.acl.user_to_phy(static_cast<int32_t>(user_id),
+                                    &record.phy_id) != 0) {
+            record.phy_id = -1;
         }
-        if (phy_id < 0 && logic_id >= 0 &&
+        if (record.phy_id < 0 && record.logic_id >= 0 &&
             symbols.acl.logic_to_phy != nullptr) {
-            if (symbols.acl.logic_to_phy(logic_id, &phy_id) != 0) {
-                phy_id = -1;
+            if (symbols.acl.logic_to_phy(record.logic_id, &record.phy_id) !=
+                0) {
+                record.phy_id = -1;
             }
         }
-        if (logic_id < 0) {
-            appendWarning(report, "cannot resolve logic id for user device " +
+        if (record.phy_id < 0) {
+            appendWarning(report, "cannot resolve the physical id of user "
+                                  "device " +
                                       std::to_string(user_id));
             continue;
         }
-
-        unsigned int dev_id = 0;
-        if (symbols.dcmi.phy_to_dev == nullptr || phy_id < 0 ||
-            symbols.dcmi.phy_to_dev(static_cast<unsigned int>(phy_id),
-                                    &dev_id) != 0) {
+        if (symbols.dcmi.phy_to_dev == nullptr ||
+            symbols.dcmi.phy_to_dev(static_cast<unsigned int>(record.phy_id),
+                                    &record.dcmi_dev_id) != 0) {
             appendWarning(report, "cannot resolve DCMI device id for phy " +
-                                      std::to_string(phy_id));
+                                      std::to_string(record.phy_id));
             continue;
         }
 
-        unsigned int urma_device_count = 0;
-        if (symbols.dcmi.urma_device_cnt == nullptr ||
-            symbols.dcmi.urma_device_cnt(dev_id, &urma_device_count) != 0) {
-            appendWarning(report, "URMA device count unavailable for dev " +
-                                      std::to_string(dev_id));
+        record.ub_device_name = readUbDeviceName(symbols, record.logic_id);
+        readSpodInfo(symbols, record.dcmi_dev_id, record, report);
+        readMainboardId(symbols, record.dcmi_dev_id, record);
+        readEidList(symbols, record.dcmi_dev_id, record, report);
+        records.push_back(std::move(record));
+    }
+
+    if (records.empty()) {
+        return Status::DeviceNotFound(
+            "no visible NPU device could be resolved" LOC_MARK);
+    }
+    return Status::OK();
+}
+
+// Topo id of a device on a 16-card fullmesh: the driver logic id, shifted by
+// eight on the second server of the super pod.
+bool mapFm16TopoId(const DeviceRecord& record, int32_t& topo_id) {
+    if (record.dcmi_dev_id > static_cast<unsigned int>(kFm16LogicIdMax)) {
+        return false;
+    }
+    if (record.server_index != 0 && record.server_index != 1) return false;
+    topo_id = static_cast<int32_t>(record.dcmi_dev_id);
+    if (record.server_index == 1) topo_id += kFm16HighGroupOffset;
+    return true;
+}
+
+Status probeDeviceEdges(const DriverSymbols& symbols,
+                        const ProbeOptions& options,
+                        std::vector<DiscoveredEndpoint>& endpoints,
+                        ProbeReport* report) {
+    std::vector<DeviceRecord> records;
+    CHECK_STATUS(collectDevices(symbols, report, records));
+
+    // Every device of a node shares the mainboard, so the first resolved
+    // device selects the topology file.
+    std::string topo_path = options.topo_path;
+    if (topo_path.empty()) {
+        for (const auto& record : records) {
+            if (record.mainboard_id < 0) continue;
+            topo_path = ResolveTopoFile(
+                static_cast<uint32_t>(record.mainboard_id),
+                record.super_pod_type, kDefaultTopoDir);
+            break;
+        }
+    }
+    if (topo_path.empty()) {
+        return Status::DeviceNotFound(
+            "no driver topology file matches this mainboard; set "
+            "MC_TENT_NPU_URMA_TOPO_PATH" LOC_MARK);
+    }
+
+    TopoData topo;
+    CHECK_STATUS(ParseTopoFile(topo_path, topo));
+    const bool fm16 = IsFm16Topo(topo);
+    if (report != nullptr) {
+        report->topo_path = topo.path;
+        report->fm16 = fm16;
+    }
+
+    // Map the mesh ports of every visible device to their EIDs. A peer that
+    // is not visible simply produces no edge.
+    std::map<int32_t, MeshPortEids> rootinfos;
+    std::map<int32_t, int32_t> topo_id_by_phy;
+    for (const auto& record : records) {
+        int32_t topo_id = record.phy_id;
+        if (fm16 && !mapFm16TopoId(record, topo_id)) {
+            appendWarning(report,
+                          "cannot resolve the fullmesh topo id of phy " +
+                              std::to_string(record.phy_id) + ", logic " +
+                              std::to_string(record.dcmi_dev_id) +
+                              ", server_index " +
+                              std::to_string(record.server_index));
             continue;
         }
-        urma_device_count =
-            std::min<unsigned int>(urma_device_count, kMaxUrmaDevicesPerNpu);
+        std::set<std::string> mesh_port_keys;
+        CollectMeshPortKeys(topo, topo_id, mesh_port_keys);
+        if (mesh_port_keys.empty()) {
+            appendWarning(report, "the topology wires no fullmesh port to phy " +
+                                      std::to_string(record.phy_id));
+            continue;
+        }
+        MeshPortEids port_to_eid;
+        auto status = CollectMeshPortEids(record.eid_hex_list, mesh_port_keys,
+                                          port_to_eid);
+        if (!status.ok()) {
+            appendWarning(report, "phy " + std::to_string(record.phy_id) +
+                                      ": " + status.ToString());
+            continue;
+        }
+        if (port_to_eid.empty()) {
+            appendWarning(report, "no fullmesh port EID for phy " +
+                                      std::to_string(record.phy_id));
+            continue;
+        }
+        topo_id_by_phy.emplace(record.phy_id, topo_id);
+        rootinfos.emplace(record.phy_id, std::move(port_to_eid));
+    }
 
-        const std::string ub_device_name =
-            readUbDeviceName(symbols, logic_id);
+    for (const auto& record : records) {
+        auto rootinfo = rootinfos.find(record.phy_id);
+        if (rootinfo == rootinfos.end()) continue;
 
-        for (unsigned int index = 0; index < urma_device_count; ++index) {
-            std::array<DcmiUrmaEidInfo, kMaxEidPerUrmaDevice> eids{};
-            unsigned int eid_count = static_cast<unsigned int>(eids.size());
-            if (symbols.dcmi.eid_list == nullptr ||
-                symbols.dcmi.eid_list(dev_id, index, eids.data(),
-                                      &eid_count) != 0) {
-                appendWarning(report, "EID list unavailable for dev " +
-                                          std::to_string(dev_id) +
-                                          " urma index " +
-                                          std::to_string(index));
-                continue;
-            }
-            eid_count = std::min<unsigned int>(eid_count, eids.size());
+        D2DEdgeInput input;
+        input.topo = &topo;
+        input.rootinfos = &rootinfos;
+        input.phy_id = record.phy_id;
+        input.fm16 = fm16;
+        if (fm16) input.fm16_topo_id = topo_id_by_phy[record.phy_id];
+        std::vector<std::string> edge_warnings;
+        input.warnings = &edge_warnings;
 
-            for (unsigned int e = 0; e < eid_count; ++e) {
-                const DcmiUrmaEidInfo& entry = eids[e];
-                if (isAllZero(entry.eid.raw, kEidBytes)) continue;
+        std::vector<UbCtpEdge> edges;
+        auto status = GenerateD2DEdges(input, edges);
+        for (auto& warning : edge_warnings) {
+            appendWarning(report, std::move(warning));
+        }
+        if (!status.ok()) {
+            appendWarning(report, "phy " + std::to_string(record.phy_id) +
+                                      ": " + status.ToString());
+            continue;
+        }
 
-                DiscoveredEndpoint endpoint;
-                endpoint.user_dev_id = static_cast<int32_t>(user_id);
-                endpoint.logic_dev_id = logic_id;
-                endpoint.phy_dev_id = phy_id;
-                endpoint.eid_index = entry.eid_index;
-                std::memcpy(endpoint.eid, entry.eid.raw, kEidBytes);
-                endpoint.eid_hex = EidToHex(endpoint.eid);
-                endpoint.info = DecodeEid(endpoint.eid);
-                endpoint.ub_device_name = ub_device_name;
-                endpoint.host_placement = false;
-                readSpodInfo(symbols, dev_id, endpoint, report);
-                readMainboardId(symbols, dev_id, endpoint);
-
-                // UB CTP uses a plain device EID: port groups and scale-out
-                // EIDs belong to other protocols or to a different path.
-                if (endpoint.info.is_port_group ||
-                    endpoint.info.is_scale_out) {
-                    if (report != nullptr) ++report->skipped_edges;
-                    continue;
-                }
-
-                endpoint.topology_name = "npu_urma:dev" +
-                                         std::to_string(phy_id) + ":eid" +
-                                         std::to_string(endpoint.eid_index);
-                if (!matchesFilter(options, endpoint)) continue;
-                endpoints.push_back(std::move(endpoint));
-                if (report != nullptr) ++report->device_edges;
-            }
+        for (const auto& edge : edges) {
+            DiscoveredEndpoint endpoint;
+            endpoint.user_dev_id = record.user_id;
+            endpoint.logic_dev_id = record.logic_id;
+            endpoint.phy_dev_id = record.phy_id;
+            if (!HexToEid(edge.comm_id, endpoint.eid)) continue;
+            endpoint.eid_hex = EidToHex(endpoint.eid);
+            auto index = record.eid_index_by_hex.find(edge.comm_id);
+            endpoint.eid_index =
+                index == record.eid_index_by_hex.end() ? 0 : index->second;
+            endpoint.info = DecodeEid(endpoint.eid);
+            endpoint.dst_eid = edge.dst_eid;
+            // The vendor stack keys a direct edge by the physical device id
+            // and switches to the topo id only for a placeholder peer.
+            endpoint.matching_id = IsNpuPlaceholderDstEid(edge.dst_eid)
+                                       ? topo_id_by_phy[record.phy_id]
+                                       : record.phy_id;
+            endpoint.super_pod_id = record.super_pod_id;
+            endpoint.server_id = record.server_index;
+            endpoint.mainboard_id = record.mainboard_id;
+            endpoint.host_placement = false;
+            endpoint.ub_device_name = record.ub_device_name;
+            endpoint.topology_name = "npu_urma:dev" +
+                                     std::to_string(record.phy_id) + ":eid" +
+                                     std::to_string(endpoint.eid_index);
+            if (!matchesFilter(options, endpoint)) continue;
+            endpoints.push_back(std::move(endpoint));
+            if (report != nullptr) ++report->device_edges;
         }
     }
     return Status::OK();
@@ -491,6 +686,78 @@ Status probeHostEdges(const ProbeOptions& options,
         if (report != nullptr) ++report->host_edges;
     }
     return Status::OK();
+}
+
+bool needsServer16FmTopoType(uint32_t mainboard_id) {
+    switch (mainboard_id) {
+        case kMainboardIdServerType1:
+        case kMainboardIdServer8Pmesh:
+        case kMainboardIdServer8PmeshUboe:
+        case kMainboardIdServer8PmeshNosp:
+        case kMainboardIdServer8PmeshNospUboe:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isProductServer(uint32_t mainboard_id) {
+    return (mainboard_id >= kMainboardIdServerMin1 &&
+            mainboard_id <= kMainboardIdServerMax1 && (mainboard_id % 2 == 1)) ||
+           (mainboard_id >= kMainboardIdServerMin2 &&
+            mainboard_id <= kMainboardIdServerMax2 && (mainboard_id % 2 == 0));
+}
+
+bool matchProductForm(uint32_t mainboard_id, uint32_t super_pod_type,
+                      std::string& topo_file_name) {
+    switch (mainboard_id) {
+        case kMainboardIdPod1:
+        case kMainboardIdPod2:
+        case kMainboardIdPod3:
+            topo_file_name = kTopoFileAtlas950;
+            return true;
+        case kMainboardIdPc16a:
+        case kMainboardIdPc16b:
+            topo_file_name = kTopoFileAtlas950Pc16;
+            return true;
+        case kMainboardIdSp1:
+            topo_file_name = kTopoFileSp1;
+            return true;
+        case kMainboardIdSp2:
+            topo_file_name = kTopoFileSp2;
+            return true;
+        case kMainboardIdSp3:
+            topo_file_name = kTopoFileSp3;
+            return true;
+        default:
+            break;
+    }
+    if (isProductServer(mainboard_id)) {
+        const bool use_16fm = needsServer16FmTopoType(mainboard_id) &&
+                              super_pod_type == kSuperPodTypeServer16Fm;
+        topo_file_name = use_16fm ? kTopoFileAtlas8502 : kTopoFileAtlas850;
+        return true;
+    }
+    return false;
+}
+
+bool parsePortsFromJson(const nlohmann::json& edge, const char* key,
+                        std::vector<std::string>& ports) {
+    if (!edge.contains(key) || !edge[key].is_array()) return false;
+    for (const auto& port : edge[key]) {
+        if (port.is_string()) ports.push_back(port.get<std::string>());
+    }
+    return true;
+}
+
+// The mesh ports of one side of a link, or nullptr when the link is not a
+// fullmesh link of that device.
+const std::vector<std::string>* meshPortsForNpu(const TopoLink& link,
+                                                int32_t npu_id) {
+    if (link.topo_type != kTopoType1DMesh) return nullptr;
+    if (link.local_a == npu_id) return &link.local_a_ports;
+    if (link.local_b == npu_id) return &link.local_b_ports;
+    return nullptr;
 }
 
 }  // namespace
@@ -571,6 +838,287 @@ EidInfo DecodeEid(const uint8_t eid[16]) {
     return info;
 }
 
+std::string MakeDiePortKey(int32_t die_id, int32_t port) {
+    return std::to_string(die_id) + "/" + std::to_string(port);
+}
+
+bool ParseDiePort(const std::string& port_str, int32_t& die_id,
+                  int32_t& port) {
+    const size_t slash = port_str.find('/');
+    if (slash == std::string::npos || slash == 0 ||
+        slash + 1 >= port_str.size()) {
+        return false;
+    }
+    try {
+        size_t parsed_die = 0;
+        size_t parsed_port = 0;
+        const int die = std::stoi(port_str.substr(0, slash), &parsed_die);
+        const int value = std::stoi(port_str.substr(slash + 1), &parsed_port);
+        if (parsed_die != slash ||
+            parsed_port != port_str.size() - (slash + 1)) {
+            return false;
+        }
+        if (die < 0 || die > kTopoDieIdMax || value < 0) return false;
+        die_id = die;
+        port = value;
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+Status ParseTopoFile(const std::string& path, TopoData& data) {
+    data.links.clear();
+    data.path.clear();
+
+    std::ifstream file(path);
+    if (!file.is_open()) {
+        return Status::InvalidArgument("cannot open topology file " + path +
+                                       LOC_MARK);
+    }
+
+    nlohmann::json document;
+    try {
+        file >> document;
+    } catch (const std::exception& e) {
+        return Status::MalformedJson(std::string("malformed topology file ") +
+                                     path + ": " + e.what() + LOC_MARK);
+    }
+    if (!document.contains("edge_list") || !document["edge_list"].is_array() ||
+        document["edge_list"].empty()) {
+        return Status::MalformedJson("topology file " + path +
+                                     " has no edge_list" LOC_MARK);
+    }
+
+    for (const auto& edge : document["edge_list"]) {
+        TopoLink link;
+        try {
+            link.net_layer = edge.value("net_layer", 0);
+            link.link_type = edge.value("link_type", std::string{});
+            link.topo_type = edge.value("topo_type", std::string{});
+            link.local_a = edge.value("local_a", 0);
+            link.local_b = edge.value("local_b", 0);
+            link.remote_a = edge.value("remote_a", -1);
+            link.remote_b = edge.value("remote_b", -1);
+        } catch (const std::exception& e) {
+            return Status::MalformedJson(std::string("malformed topology "
+                                                     "edge in ") +
+                                         path + ": " + e.what() + LOC_MARK);
+        }
+        parsePortsFromJson(edge, "local_a_ports", link.local_a_ports);
+        parsePortsFromJson(edge, "local_b_ports", link.local_b_ports);
+        data.links.push_back(std::move(link));
+    }
+
+    data.path = path;
+    return Status::OK();
+}
+
+std::string ResolveTopoFile(uint32_t mainboard_id, uint32_t super_pod_type,
+                            const std::string& topo_dir) {
+    std::string file_name;
+    if (!matchProductForm(mainboard_id, super_pod_type, file_name)) {
+        return {};
+    }
+    const std::string full_path = topo_dir + "/" + file_name;
+    if (!fileExists(full_path)) return {};
+    return full_path;
+}
+
+void CollectMeshPortKeys(const TopoData& data, int32_t npu_id,
+                         std::set<std::string>& mesh_port_keys) {
+    mesh_port_keys.clear();
+    for (const auto& link : data.links) {
+        const std::vector<std::string>* ports = meshPortsForNpu(link, npu_id);
+        if (ports == nullptr) continue;
+        for (const auto& port_str : *ports) {
+            int32_t die_id = -1;
+            int32_t port = -1;
+            if (!ParseDiePort(port_str, die_id, port)) continue;
+            mesh_port_keys.insert(MakeDiePortKey(die_id, port));
+        }
+    }
+}
+
+Status CollectMeshPortEids(const std::vector<std::string>& eid_hex_list,
+                           const std::set<std::string>& mesh_port_keys,
+                           MeshPortEids& port_to_eid) {
+    port_to_eid.clear();
+    for (const auto& eid_hex : eid_hex_list) {
+        uint8_t raw[kEidBytes]{};
+        if (!HexToEid(eid_hex, raw)) continue;
+        const EidInfo info = DecodeEid(raw);
+        if (!info.valid || info.is_port_group) continue;
+        if (info.port_id < 0 || info.port_id > kPortMaxValue) continue;
+        const std::string key = MakeDiePortKey(info.die_id, info.port_id);
+        if (mesh_port_keys.count(key) == 0) continue;
+
+        auto existing = port_to_eid.find(key);
+        if (existing == port_to_eid.end()) {
+            port_to_eid.emplace(key, eid_hex);
+            continue;
+        }
+        if (existing->second != eid_hex) {
+            return Status::InternalError(
+                "fullmesh port " + key + " resolves to two different EIDs" +
+                LOC_MARK);
+        }
+    }
+    return Status::OK();
+}
+
+bool IsFm16Topo(const TopoData& data) {
+    bool has_mesh = false;
+    for (const auto& link : data.links) {
+        if (link.topo_type == kTopoTypeClos) return false;
+        if (link.topo_type == kTopoType1DMesh) has_mesh = true;
+    }
+    return has_mesh;
+}
+
+std::string FormatNpuDstEid(int32_t topo_id) {
+    return std::string(kNpuDstEidPrefix) + std::to_string(topo_id);
+}
+
+bool IsNpuPlaceholderDstEid(const std::string& dst_eid) {
+    if (dst_eid.size() <= kNpuDstEidPrefixLen ||
+        dst_eid.compare(0, kNpuDstEidPrefixLen, kNpuDstEidPrefix) != 0) {
+        return false;
+    }
+    const std::string suffix = dst_eid.substr(kNpuDstEidPrefixLen);
+    // Canonical decimal: no leading zero, at most two digits, at most 15.
+    if (suffix.empty() || suffix.size() > 2 ||
+        (suffix[0] == '0' && suffix.size() != 1)) {
+        return false;
+    }
+    int32_t value = 0;
+    for (const char digit : suffix) {
+        if (digit < '0' || digit > '9') return false;
+        value = value * 10 + (digit - '0');
+    }
+    return value <= kFm16TopoIdMax;
+}
+
+Status GenerateD2DEdges(const D2DEdgeInput& input,
+                        std::vector<UbCtpEdge>& edges) {
+    edges.clear();
+    if (input.topo == nullptr || input.rootinfos == nullptr) {
+        return Status::InvalidArgument(
+            "D2D edge generation needs a topology and rootinfos" LOC_MARK);
+    }
+    if (input.phy_id < 0) {
+        return Status::InvalidArgument(
+            "D2D edge generation needs a device id" LOC_MARK);
+    }
+
+    const auto self_it = input.rootinfos->find(input.phy_id);
+    if (self_it == input.rootinfos->end() || self_it->second.empty()) {
+        if (input.warnings != nullptr) {
+            input.warnings->push_back("no fullmesh port for phy " +
+                                      std::to_string(input.phy_id));
+        }
+        return Status::OK();
+    }
+    const MeshPortEids& self = self_it->second;
+    const int32_t self_topo_id = input.fm16 ? input.fm16_topo_id : input.phy_id;
+
+    for (const auto& link : input.topo->links) {
+        if (link.link_type != kLinkTypePeer2Peer ||
+            link.topo_type != kTopoType1DMesh) {
+            continue;
+        }
+        const bool on_a = link.local_a == self_topo_id;
+        const bool on_b = link.local_b == self_topo_id;
+        if (!on_a && !on_b) continue;
+
+        const int32_t peer_id = on_a ? link.local_b : link.local_a;
+        const std::vector<std::string>& local_ports =
+            on_a ? link.local_a_ports : link.local_b_ports;
+        const std::vector<std::string>& peer_ports =
+            on_a ? link.local_b_ports : link.local_a_ports;
+        if (local_ports.empty() || local_ports.size() != peer_ports.size()) {
+            if (input.warnings != nullptr) {
+                input.warnings->push_back(
+                    "fullmesh link phy " + std::to_string(input.phy_id) +
+                    " peer " + std::to_string(peer_id) +
+                    " has an unusable port list");
+            }
+            continue;
+        }
+
+        const MeshPortEids* peer = nullptr;
+        if (!input.fm16) {
+            const auto peer_it = input.rootinfos->find(peer_id);
+            if (peer_it == input.rootinfos->end()) {
+                if (input.warnings != nullptr) {
+                    input.warnings->push_back(
+                        "peer " + std::to_string(peer_id) + " of phy " +
+                        std::to_string(input.phy_id) + " is not visible");
+                }
+                continue;
+            }
+            peer = &peer_it->second;
+        }
+
+        // Ports are paired by index: the i-th local port is wired to the
+        // i-th peer port. The key is rebuilt from the parsed values so a
+        // file that spells a port differently still resolves.
+        for (size_t i = 0; i < local_ports.size(); ++i) {
+            int32_t local_die = -1;
+            int32_t local_port = -1;
+            if (!ParseDiePort(local_ports[i], local_die, local_port)) {
+                if (input.warnings != nullptr) {
+                    input.warnings->push_back("unparsable fullmesh port " +
+                                              local_ports[i] + " of phy " +
+                                              std::to_string(input.phy_id));
+                }
+                continue;
+            }
+            const auto local_eid =
+                self.find(MakeDiePortKey(local_die, local_port));
+            if (local_eid == self.end()) {
+                if (input.warnings != nullptr) {
+                    input.warnings->push_back(
+                        "no EID for fullmesh port " + local_ports[i] +
+                        " of phy " + std::to_string(input.phy_id));
+                }
+                continue;
+            }
+
+            UbCtpEdge edge;
+            edge.comm_id = local_eid->second;
+            edge.peer_id = peer_id;
+            if (input.fm16) {
+                edge.dst_eid = FormatNpuDstEid(peer_id);
+            } else {
+                int32_t peer_die = -1;
+                int32_t peer_port = -1;
+                if (!ParseDiePort(peer_ports[i], peer_die, peer_port)) {
+                    if (input.warnings != nullptr) {
+                        input.warnings->push_back("unparsable fullmesh port " +
+                                                  peer_ports[i] + " of peer " +
+                                                  std::to_string(peer_id));
+                    }
+                    continue;
+                }
+                const auto peer_eid =
+                    peer->find(MakeDiePortKey(peer_die, peer_port));
+                if (peer_eid == peer->end()) {
+                    if (input.warnings != nullptr) {
+                        input.warnings->push_back(
+                            "no EID for fullmesh port " + peer_ports[i] +
+                            " of peer " + std::to_string(peer_id));
+                    }
+                    continue;
+                }
+                edge.dst_eid = peer_eid->second;
+            }
+            edges.push_back(std::move(edge));
+        }
+    }
+    return Status::OK();
+}
+
 std::vector<HostEidEntry> ParseUrmaAdminOutput(const std::string& text) {
     std::vector<HostEidEntry> entries;
     std::istringstream stream(text);
@@ -623,9 +1171,21 @@ Status ProbeEndpoints(const ProbeOptions& options,
     endpoints.clear();
     const DriverSymbols& symbols = LoadDriverSymbols();
 
-    CHECK_STATUS(probeDeviceEdges(symbols, options, endpoints, report));
-    if (options.enable_host_endpoint) {
-        CHECK_STATUS(probeHostEdges(options, endpoints, report));
+    // Topology discovery and the transport both call this, and they must see
+    // the same edges, so the override comes from the environment when the
+    // caller passes none.
+    ProbeOptions resolved = options;
+    if (resolved.topo_path.empty()) {
+        const char* override_path =
+            std::getenv("MC_TENT_NPU_URMA_TOPO_PATH");
+        if (override_path != nullptr && override_path[0] != '\0') {
+            resolved.topo_path = override_path;
+        }
+    }
+
+    CHECK_STATUS(probeDeviceEdges(symbols, resolved, endpoints, report));
+    if (resolved.enable_host_endpoint) {
+        CHECK_STATUS(probeHostEdges(resolved, endpoints, report));
     }
 
     if (endpoints.empty()) {

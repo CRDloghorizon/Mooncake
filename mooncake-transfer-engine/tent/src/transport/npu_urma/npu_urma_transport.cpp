@@ -523,19 +523,17 @@ Status NpuUrmaTransport::install(std::string& local_segment_name,
     if (!status.ok()) return impl_->failInstall(status);
 
     bool has_device = false;
-    bool has_host = false;
     for (const auto& context : impl_->contexts) {
         if (!context) continue;
-        if (context->device().host_placement) {
-            has_host = true;
-        } else {
-            has_device = true;
-        }
+        if (!context->device().host_placement) has_device = true;
     }
     caps.dram_to_dram = true;
     caps.gpu_to_gpu = has_device;
-    caps.dram_to_gpu = has_device && has_host;
-    caps.gpu_to_dram = has_device && has_host;
+    // A device endpoint and a host endpoint are never the two ends of one
+    // wire: the vendor stack wires them through route entries, which this
+    // transport does not generate, so no cross-placement path can match.
+    caps.dram_to_gpu = false;
+    caps.gpu_to_dram = false;
 
     impl_->installed.store(true, std::memory_order_release);
     return Status::OK();

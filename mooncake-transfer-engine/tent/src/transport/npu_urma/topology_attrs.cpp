@@ -35,7 +35,10 @@ std::string encodeDeviceMetadata(Topology::NicID topology_id,
                   {"eid", device.eid_hex},
                   {"eid_index", device.eid_index},
                   {"ub_device_name", device.ub_device_name},
-                  {"phy_device_id", device.phy_dev_id}};
+                  {"phy_device_id", device.phy_dev_id},
+                  {"dst_eid", device.dst_eid},
+                  {"plane", device.plane},
+                  {"matching_id", device.matching_id}};
     return value.dump();
 }
 
@@ -58,6 +61,9 @@ Status decodeDeviceMetadata(const std::string& encoded, DeviceMetadata& out) {
         out.eid_index = value.value("eid_index", 0u);
         out.ub_device_name = value.value("ub_device_name", std::string{});
         out.phy_device_id = value.value("phy_device_id", -1);
+        out.dst_eid = value.value("dst_eid", std::string{});
+        out.plane = value.value("plane", std::string{});
+        out.matching_id = value.value("matching_id", -1);
     } catch (const std::exception& e) {
         return Status::MalformedJson(
             std::string("malformed NPU URMA device metadata: ") + e.what() +
@@ -77,6 +83,7 @@ void encodeTopologyDeviceAttributes(
     attrs["npu_urma.device_index"] = std::to_string(device_index);
     attrs["npu_urma.eid_index"] = std::to_string(device.eid_index);
     attrs["npu_urma.eid"] = device.eid_hex;
+    attrs["npu_urma.dst_eid"] = device.dst_eid;
     attrs["npu_urma.protocol"] = "ub_ctp";
     attrs["npu_urma.placement"] = device.host_placement ? "host" : "device";
     attrs["npu_urma.ub_device_name"] = device.ub_device_name;

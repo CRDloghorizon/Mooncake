@@ -37,6 +37,11 @@ struct DeviceMetadata {
     uint32_t eid_index{0};
     std::string ub_device_name;
     int32_t phy_device_id{-1};
+    // Edge fields. A peer only selects this endpoint when its own edge names
+    // `eid_hex` as dst_eid, so they travel with the published device.
+    std::string dst_eid;
+    std::string plane;
+    int32_t matching_id{-1};
 };
 
 std::string encodeDeviceMetadata(Topology::NicID topology_id,

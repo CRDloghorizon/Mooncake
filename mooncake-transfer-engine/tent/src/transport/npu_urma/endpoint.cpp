@@ -21,6 +21,8 @@
 #include <thread>
 #include <utility>
 
+#include "tent/transport/npu_urma/edge_match.h"
+
 namespace mooncake::tent::npu_urma {
 namespace {
 
@@ -147,6 +149,9 @@ Status NpuUrmaEndpoint::makeBootstrapDesc(const std::string& segment_name,
     output.local_protocol = spec.protocol;
     output.local_addr_type = spec.addr_type;
     output.local_addr_hex = EidToHex(spec.addr);
+    output.local_dst_eid = context_->device().dst_eid;
+    output.local_plane = context_->device().plane;
+    output.local_matching_id = context_->device().matching_id;
     output.local_loc_type = spec.loc_type;
     output.local_dev_phy_id = spec.dev_phy_id;
     output.local_super_dev_id = spec.super_dev_id;
@@ -208,6 +213,24 @@ Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
     remote.super_dev_id = peer.local_super_dev_id;
     remote.super_pod_idx = peer.local_super_pod_idx;
     remote.server_idx = peer.local_server_idx;
+
+    // The channel only comes up when both endpoints sit on the two ends of
+    // the same wire, so the peer's edge must name this endpoint's address
+    // and this endpoint's edge must name the peer's address.
+    EdgeKey remote_key;
+    remote_key.comm_id = peer.local_addr_hex;
+    remote_key.dst_eid = peer.local_dst_eid;
+    remote_key.plane = peer.local_plane;
+    remote_key.device_placement = peer.local_loc_type == kLocTypeDevice;
+    remote_key.local_id = peer.local_matching_id;
+    const EdgeKey local_key = MakeEdgeKey(context_->device());
+    if (!EdgePairUsable(local_key, remote_key)) {
+        return failLocked(Status::InvalidArgument(
+            "the peer endpoint is not the other end of this edge: local "
+            "comm_id=" + local_key.comm_id + " dst_eid=" + local_key.dst_eid +
+            ", peer comm_id=" + remote_key.comm_id +
+            " dst_eid=" + remote_key.dst_eid + LOC_MARK));
+    }
 
     // hcomm cannot build a channel from an endpoint to itself: the first
     // hardware run failed on a same-card, same-EID self-loopback. Reject it

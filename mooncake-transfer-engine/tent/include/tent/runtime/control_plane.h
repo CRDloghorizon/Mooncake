@@ -138,14 +138,20 @@ struct NpuUrmaBootstrapDesc {
     uint32_t local_super_dev_id = 0;
     uint32_t local_super_pod_idx = 0;
     uint32_t local_server_idx = 0;
+    // Edge the local endpoint was created for. The peer may only use this
+    // endpoint when its own dst_eid equals local_addr_hex, so the edge
+    // travels with the identity.
+    std::string local_dst_eid;
+    std::string local_plane;
+    int32_t local_matching_id = -1;
     int local_device_id = -1;
     uint32_t listen_port = 0;
     uint32_t role = 0;               // 0 = client, 1 = server
     std::string channel_name;
     uint32_t channel_num = 0;
     uint32_t notify_num = 0;
-    // The built-in host CPU URMA channel requires exchangeAllMems; remote
-    // memory handles are therefore never carried here.
+    // The built-in URMA channel requires exchangeAllMems; remote memory
+    // handles are therefore never carried here.
     bool exchange_all_mems = true;
     uint64_t endpoint_generation = 0;
     uint64_t segment_generation = 0;
@@ -167,6 +173,9 @@ inline void to_json(nlohmann::json& j, const NpuUrmaBootstrapDesc& desc) {
         {"local_super_dev_id", desc.local_super_dev_id},
         {"local_super_pod_idx", desc.local_super_pod_idx},
         {"local_server_idx", desc.local_server_idx},
+        {"local_dst_eid", desc.local_dst_eid},
+        {"local_plane", desc.local_plane},
+        {"local_matching_id", desc.local_matching_id},
         {"local_device_id", desc.local_device_id},
         {"listen_port", desc.listen_port},
         {"role", desc.role},
@@ -196,6 +205,9 @@ inline void from_json(const nlohmann::json& j, NpuUrmaBootstrapDesc& desc) {
     desc.local_super_dev_id = j.value("local_super_dev_id", 0u);
     desc.local_super_pod_idx = j.value("local_super_pod_idx", 0u);
     desc.local_server_idx = j.value("local_server_idx", 0u);
+    desc.local_dst_eid = j.value("local_dst_eid", "");
+    desc.local_plane = j.value("local_plane", "");
+    desc.local_matching_id = j.value("local_matching_id", -1);
     desc.local_device_id = j.value("local_device_id", -1);
     desc.listen_port = j.value("listen_port", 0u);
     desc.role = j.value("role", 0u);

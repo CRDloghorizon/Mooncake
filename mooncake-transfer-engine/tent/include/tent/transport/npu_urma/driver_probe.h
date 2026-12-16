@@ -17,6 +17,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -35,13 +37,27 @@
 //     exposes them), plus DSMI for the UB device name used to pair a host
 //     port group with a device.
 //
+// A device endpoint is never "any EID of the card": a UB CTP channel only
+// comes up when the local address is the mesh port that is physically wired
+// to the peer, and the peer endpoint carries the EID of the port on the other
+// end of the same wire. Edges are therefore generated the way the vendor
+// stack generates them:
+//
+//   1. the driver topology file (edge_list) says which "<die>/<port>" of which
+//      device is wired to which "<die>/<port>" of which peer;
+//   2. every visible device maps its own "<die>/<port>" to the EID DCMI
+//      reports for it;
+//   3. one edge per wired port pair: comm_id = local port EID, dst_eid = peer
+//      port EID.
+//
+// Both ends of a wire must agree, which is what the edge matcher checks.
+//
 // Every native entry point is dlopen'ed with a symbol fallback chain, and a
 // missing symbol only degrades the corresponding field. A single unavailable
 // item skips that edge with a warning; only "no device at all" is an error.
 //
-// Only UB CTP device and host endpoints are produced. Other protocols, the
-// hardware topology files and cross-node topology are deliberately out of
-// scope.
+// Only UB CTP device and host endpoints are produced. Other protocols, CLOS
+// gateway edges and cross-node topology are deliberately out of scope.
 
 namespace mooncake {
 namespace tent {
@@ -58,7 +74,50 @@ struct EidInfo {
     bool valid{false};
 };
 
-// One candidate edge. `spec()` is what the adapter turns into an hcomm
+// One entry of the driver topology file (the "edge_list" array).
+struct TopoLink {
+    int32_t net_layer{0};
+    std::string link_type;  // PEER2PEER, PEER2NET
+    std::string topo_type;  // 1DMESH, CLOS
+    int32_t local_a{0};
+    int32_t local_b{0};
+    int32_t remote_a{-1};
+    int32_t remote_b{-1};
+    std::vector<std::string> local_a_ports;  // "<die>/<port>"
+    std::vector<std::string> local_b_ports;
+};
+
+struct TopoData {
+    std::vector<TopoLink> links;
+    std::string path;  // file the links were parsed from
+};
+
+// Mesh port EIDs of one device: "<die>/<port>" -> 32 hex characters.
+using MeshPortEids = std::map<std::string, std::string>;
+
+// One wired port pair. `comm_id` is the address the local endpoint is created
+// with; `dst_eid` is the address the peer endpoint must be created with.
+struct UbCtpEdge {
+    std::string comm_id;
+    std::string dst_eid;
+    int32_t peer_id{-1};  // topology id of the peer device
+};
+
+// Input of GenerateD2DEdges.
+struct D2DEdgeInput {
+    const TopoData* topo{nullptr};
+    // Mesh port EIDs of every device this process can see, keyed by physical
+    // device id.
+    const std::map<int32_t, MeshPortEids>* rootinfos{nullptr};
+    int32_t phy_id{-1};        // device the edges are generated for
+    bool fm16{false};          // 16-card fullmesh: peers are named by topo id
+    int32_t fm16_topo_id{-1};  // topo id of phy_id when fm16 is set
+    // Links that cannot be turned into edges are recorded here instead of
+    // failing the whole device.
+    std::vector<std::string>* warnings{nullptr};
+};
+
+// One candidate endpoint. `spec()` is what the adapter turns into an hcomm
 // EndpointDesc; the remaining fields are diagnostics and topology attributes.
 struct DiscoveredEndpoint {
     // Identity. ACL exposes user ids; DCMI/DSMI expect the driver logic id.
@@ -66,13 +125,25 @@ struct DiscoveredEndpoint {
     int32_t logic_dev_id{-1};
     int32_t phy_dev_id{-1};
 
-    // Address.
+    // Address. For a device endpoint this is the edge comm_id: the EID of the
+    // local mesh port that is wired to `dst_eid`.
     uint8_t eid[16]{};
     uint32_t eid_index{0};
     std::string eid_hex;  // 32 hex characters, no separators
 
     // Decoded EID fields.
     EidInfo info{};
+
+    // Edge. `dst_eid` is the peer address this endpoint can reach: a 32 hex
+    // EID, or the "npu:<topo id>" placeholder of a 16-card fullmesh. It is
+    // empty for a host endpoint, which is not wired to one device.
+    std::string dst_eid;
+    // Always empty for a direct device-to-device edge; kept so the matcher
+    // can compare it with a peer that publishes planes.
+    std::string plane;
+    // Matching id: the physical device id, or the fullmesh topo id when the
+    // edge uses the "npu:" placeholder.
+    int32_t matching_id{-1};
 
     // Location. -1 means the driver did not report the value.
     int64_t super_device_id{-1};
@@ -95,12 +166,18 @@ struct ProbeOptions {
     // Host endpoints come from `urma_admin show`, which is a process-level
     // command; disable it for device-only deployments.
     bool enable_host_endpoint{true};
+    // Topology file used to wire device edges. Empty selects the driver file
+    // that matches the mainboard id, or MC_TENT_NPU_URMA_TOPO_PATH when that
+    // variable is set; the environment is used so topology discovery and the
+    // transport, which both probe, always agree on the edges.
+    std::string topo_path;
 };
 
 struct ProbeReport {
     size_t device_edges{0};
     size_t host_edges{0};
-    size_t skipped_edges{0};
+    std::string topo_path;
+    bool fm16{false};
     std::vector<std::string> warnings;
 };
 
@@ -120,6 +197,45 @@ bool HexToEid(const std::string& text, uint8_t eid[16]);
 
 // Decodes byte 6 of an EID. Never touches the driver.
 EidInfo DecodeEid(const uint8_t eid[16]);
+
+// "<die>/<port>" key of a mesh port.
+std::string MakeDiePortKey(int32_t die_id, int32_t port);
+
+// Parses "<die>/<port>". The die must be 0 or 1 and the port must be
+// non-negative; the whole string must be consumed.
+bool ParseDiePort(const std::string& port_str, int32_t& die_id, int32_t& port);
+
+// Reads and parses a driver topology file.
+Status ParseTopoFile(const std::string& path, TopoData& data);
+
+// Selects the topology file of a product form inside `topo_dir`. Returns an
+// empty string for an unknown mainboard id or a missing file.
+std::string ResolveTopoFile(uint32_t mainboard_id, uint32_t super_pod_type,
+                            const std::string& topo_dir);
+
+// Collects the mesh port keys the topology wires to `npu_id`.
+void CollectMeshPortKeys(const TopoData& data, int32_t npu_id,
+                         std::set<std::string>& mesh_port_keys);
+
+// Maps the mesh ports of one device to their EIDs. Port-group EIDs and ports
+// above 8 are not mesh ports, and a port that resolves to two different EIDs
+// is an error.
+Status CollectMeshPortEids(const std::vector<std::string>& eid_hex_list,
+                           const std::set<std::string>& mesh_port_keys,
+                           MeshPortEids& port_to_eid);
+
+// A 16-card fullmesh has fullmesh links and no CLOS links.
+bool IsFm16Topo(const TopoData& data);
+
+// Formats a 16-card fullmesh peer topo id as dst_eid.
+std::string FormatNpuDstEid(int32_t topo_id);
+
+// Whether dst_eid is a canonical "npu:<topo id 0-15>" placeholder.
+bool IsNpuPlaceholderDstEid(const std::string& dst_eid);
+
+// Generates the direct device-to-device edges of one device.
+Status GenerateD2DEdges(const D2DEdgeInput& input,
+                        std::vector<UbCtpEdge>& edges);
 
 // One `urma_admin show` row.
 struct HostEidEntry {

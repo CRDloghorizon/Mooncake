@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "tent/transport/npu_urma/device_selection.h"
+#include "tent/transport/npu_urma/edge_match.h"
 
 namespace mooncake::tent::npu_urma {
 namespace {
@@ -382,7 +383,13 @@ Status NpuUrmaWorkers::chooseAndResolveEndpoint(
     std::shared_ptr<NpuUrmaEndpoint>& endpoint, NpuUrmaPostPath& path,
     ChannelPtr& channel) {
     for (const auto& local : orderedLocalDevices(pending.device_mask)) {
+        const EdgeKey local_key = MakeEdgeKey(local->device());
         for (const auto& remote : route.remote_devices) {
+            // Only a peer on the other end of the same wire can be reached
+            // from this endpoint; anything else would build a channel that
+            // never becomes ready.
+            if (!EdgePairUsable(local_key, MakeEdgeKey(remote))) continue;
+
             // The generation is unknown before the endpoint exists, so rail
             // health is probed with a placeholder generation.
             const NpuUrmaPostPath probe{local->topologyId(),
