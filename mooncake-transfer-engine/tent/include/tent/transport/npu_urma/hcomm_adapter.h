@@ -26,7 +26,7 @@
 // Thin boundary over the hcomm host-side API (UB CTP / URMA CTP).
 //
 // The interface deliberately mirrors hcomm instead of introducing a generic
-// neutral model: hcomm is already a thin wrapper over URMA, and the host CPU
+// neutral model: hcomm is already a thin wrapper over URMA, and the built-in
 // URMA channel has no completion queue, no per-WR token, no notify and no
 // batch submission. The adapter therefore owns exactly four things that the
 // native API does not provide:
@@ -36,6 +36,12 @@
 //   2. a channel lifetime table (ChannelHandle is a plain uint64_t);
 //   3. error normalization from HcommResult / HcclResult to tent::Status;
 //   4. a mock injection point so the data path can be tested without hardware.
+//
+// The engine follows the endpoint placement, the way the vendor stack picks
+// it: a device endpoint runs on COMM_ENGINE_AICPU_TS and a host endpoint on
+// COMM_ENGINE_CPU. A thread-scheduler engine has no implicit current thread,
+// so every channel owns one thread handle from HcommThreadAlloc and every
+// operation is issued on it.
 //
 // No hcomm header is included here; only hcomm_adapter.cpp talks to hcomm.
 
@@ -103,8 +109,8 @@ struct EndpointSpec {
 };
 
 // One channel description. exchangeAllMems is always true because the
-// built-in host CPU URMA channel cannot take memory handles from the
-// descriptor; notifyNum is not exposed because that channel builds no notify.
+// built-in URMA channel cannot take memory handles from the descriptor;
+// notifyNum is not exposed because that channel builds no notify.
 struct ChannelSpec {
     EndpointSpec remote;
     uint32_t role{kRoleClient};
@@ -165,7 +171,7 @@ class HcommAdapter {
     // the handle intact so the caller can retry; a null handle is a no-op.
     virtual Status closeEndpoint(ContextPtr& context) = 0;
     virtual Status listenPort(const ContextPtr& context, uint16_t& port) = 0;
-    // Reported limits are informational: the host CPU URMA channel already
+    // Reported limits are informational: the built-in URMA channel already
     // slices by the device limits internally, so the adapter never splits.
     virtual Status limits(const ContextPtr& context, Limits& limits) = 0;
 
@@ -188,7 +194,8 @@ class HcommAdapter {
     // `channels` so the caller can retry exactly the ones still alive.
     virtual Status destroyChannels(std::vector<ChannelPtr>& channels) = 0;
 
-    // Data path. The host CPU data plane always passes thread == 0.
+    // Data path. Every operation is issued on the thread handle the channel
+    // owns; a channel must not be used from two caller threads at once.
     //
     // On a native post error `posted` is the number of leading requests that
     // were accepted; those must still be completed through poll().

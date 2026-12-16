@@ -53,6 +53,11 @@ constexpr int32_t kHcclTimeout = 9;
 constexpr int32_t kHcclAgain = 20;
 constexpr int32_t kHcclSuspending = 22;
 
+// Notifies requested per channel thread. The vendor device data plane
+// allocates its AICPU thread scheduler threads without notifies and completes
+// through the channel drain and fence, and this data path does the same.
+constexpr uint32_t kNotifyNumPerThread = 0;
+
 // Status::TooManyRequests means "retry later"; Status::TimedOut means "no
 // drain guarantee". Neither may release buffers or dequeue tokens.
 Status mapError(const char* what, int32_t rc) {
@@ -180,9 +185,13 @@ class RealContext final : public Context {
     uint16_t port_{0};
 };
 
+// A channel owns the thread handle its operations are issued on: the AICPU
+// thread scheduler has no implicit "current thread" the way the host CPU
+// engine does, so every channel gets one from HcommThreadAlloc.
 class RealChannel final : public Channel {
    public:
-    explicit RealChannel(ChannelHandle handle) : handle_(handle) {}
+    RealChannel(ChannelHandle handle, ThreadHandle thread)
+        : handle_(handle), thread_(thread) {}
 
     [[nodiscard]] bool valid() const noexcept override { return handle_ != 0; }
     [[nodiscard]] uint64_t id() const noexcept override {
@@ -190,11 +199,21 @@ class RealChannel final : public Channel {
     }
 
     [[nodiscard]] ChannelHandle handle() const noexcept { return handle_; }
+    [[nodiscard]] ThreadHandle thread() const noexcept { return thread_; }
+    // Once the native channel is gone only the thread handle is left, so a
+    // retry must free the thread without destroying the channel again.
+    [[nodiscard]] bool destroyed() const noexcept { return destroyed_; }
+    void markDestroyed() noexcept {
+        destroyed_ = true;
+        handle_ = 0;
+    }
     [[nodiscard]] std::mutex& mutex() noexcept { return mutex_; }
     [[nodiscard]] std::deque<uint64_t>& tokens() noexcept { return tokens_; }
 
    private:
     ChannelHandle handle_{0};
+    ThreadHandle thread_{0};
+    bool destroyed_{false};
     std::mutex mutex_;
     // Submission order is the only completion order hcomm can express.
     std::deque<uint64_t> tokens_;
@@ -314,7 +333,7 @@ class RealHcommAdapter final : public HcommAdapter {
         if (real == nullptr || !real->valid()) {
             return Status::InvalidArgument("invalid endpoint" LOC_MARK);
         }
-        // The public API exposes no device limits, and the host CPU URMA
+        // The public API exposes no device limits, and the built-in URMA
         // channel already slices every work request by the device limits, so
         // the adapter reports "not reported" and never splits.
         limits.max_write_size = 0;
@@ -374,6 +393,14 @@ class RealHcommAdapter final : public HcommAdapter {
             return Status::InvalidArgument("no channel spec" LOC_MARK);
         }
 
+        // The engine follows the endpoint placement, the way the vendor
+        // stack picks it: a device endpoint runs on the AICPU thread
+        // scheduler, a host endpoint on the host CPU.
+        const CommEngine engine =
+            real->desc().loc.locType == ENDPOINT_LOC_TYPE_DEVICE
+                ? COMM_ENGINE_AICPU_TS
+                : COMM_ENGINE_CPU;
+
         std::vector<HcommChannelDesc> descs(specs.size());
         if (HcommChannelDescInit(descs.data(),
                                  static_cast<uint32_t>(descs.size())) !=
@@ -389,8 +416,9 @@ class RealHcommAdapter final : public HcommAdapter {
             fillEndpointDesc(spec.remote, descs[i].remoteEndpoint);
             descs[i].role = static_cast<HcommSocketRole>(spec.role);
             descs[i].port = spec.port;
-            // The built-in host CPU URMA channel cannot take memory handles
-            // from the descriptor and builds no notify.
+            // The built-in URMA channel cannot take memory handles from the
+            // descriptor, and this data path completes through drain and
+            // fence, so it builds no notify.
             descs[i].exchangeAllMems = true;
             descs[i].notifyNum = 0;
             descs[i].ubAttr.sqDepth = spec.sq_depth;
@@ -402,25 +430,62 @@ class RealHcommAdapter final : public HcommAdapter {
 
         std::vector<ChannelHandle> handles(specs.size(), 0);
         const int32_t rc = HcommChannelCreate(
-            real->handle(), COMM_ENGINE_CPU, descs.data(),
+            real->handle(), engine, descs.data(),
             static_cast<uint32_t>(descs.size()), handles.data());
         if (rc != kHcommOk) {
             // A failed create may still have produced some channels; adopt
             // them so the caller can destroy exactly what exists.
             for (ChannelHandle handle : handles) {
                 if (handle != 0) {
-                    channels.push_back(std::make_shared<RealChannel>(handle));
+                    channels.push_back(
+                        std::make_shared<RealChannel>(handle, 0));
                 }
             }
             return mapError("HcommChannelCreate", rc);
         }
-        channels.reserve(channels.size() + handles.size());
+
+        // Destroy what this call created when a later step fails, so no
+        // channel outlives the failure without an owner.
+        auto rollback = [&handles, &channels](Status failure) {
+            std::vector<ChannelHandle> created;
+            for (ChannelHandle handle : handles) {
+                if (handle != 0) created.push_back(handle);
+            }
+            if (created.empty()) return failure;
+            const int32_t destroy_rc = HcommChannelDestroy(
+                created.data(), static_cast<uint32_t>(created.size()));
+            if (destroy_rc != kHcommOk) {
+                for (ChannelHandle handle : created) {
+                    channels.push_back(
+                        std::make_shared<RealChannel>(handle, 0));
+                }
+            }
+            return failure;
+        };
+
         for (ChannelHandle handle : handles) {
             if (handle == 0) {
-                return Status::InternalError(
-                    "HcommChannelCreate returned a null channel" LOC_MARK);
+                return rollback(Status::InternalError(
+                    "HcommChannelCreate returned a null channel" LOC_MARK));
             }
-            channels.push_back(std::make_shared<RealChannel>(handle));
+        }
+
+        // One thread per channel: a worker owns one channel of every endpoint
+        // it posts on, so a channel is never used from two threads at once.
+        // No notify is requested per thread, matching the vendor data plane.
+        std::vector<ThreadHandle> threads(handles.size(), 0);
+        std::vector<uint32_t> notify_num(handles.size(), kNotifyNumPerThread);
+        const int32_t thread_rc =
+            HcommThreadAlloc(engine, static_cast<uint32_t>(handles.size()),
+                             notify_num.data(), threads.data());
+        if (thread_rc != kHcommOk) {
+            return rollback(mapError("HcommThreadAlloc", thread_rc));
+        }
+
+        channels.reserve(channels.size() + handles.size());
+        for (size_t i = 0; i < handles.size(); ++i) {
+            channels.push_back(
+                std::make_shared<RealChannel>(handles[i], threads[i]));
         }
         return Status::OK();
     }
@@ -461,19 +526,39 @@ class RealHcommAdapter final : public HcommAdapter {
         std::vector<ChannelPtr> remaining;
         for (auto& channel : channels) {
             auto* real = dynamic_cast<RealChannel*>(channel.get());
-            if (real == nullptr || !real->valid()) {
+            if (real == nullptr) {
                 channel.reset();
                 continue;
             }
-            ChannelHandle handle = real->handle();
-            const int32_t rc = HcommChannelDestroy(&handle, 1);
-            if (rc != kHcommOk) {
-                if (first_error.ok()) {
-                    first_error = mapError("HcommChannelDestroy", rc);
+
+            if (!real->destroyed()) {
+                ChannelHandle handle = real->handle();
+                const int32_t rc = HcommChannelDestroy(&handle, 1);
+                if (rc != kHcommOk) {
+                    if (first_error.ok()) {
+                        first_error = mapError("HcommChannelDestroy", rc);
+                    }
+                    // Keep the handle so a retry can destroy it later.
+                    remaining.push_back(std::move(channel));
+                    continue;
                 }
-                // Keep the handle so a retry can destroy it later.
-                remaining.push_back(std::move(channel));
-                continue;
+                real->markDestroyed();
+            }
+
+            // The thread only exists for this channel, so it is released once
+            // the channel is gone.
+            ThreadHandle thread = real->thread();
+            if (thread != 0) {
+                const int32_t rc = HcommThreadFree(&thread, 1);
+                if (rc != kHcommOk) {
+                    if (first_error.ok()) {
+                        first_error = mapError("HcommThreadFree", rc);
+                    }
+                    // Keep the entry so a retry frees the thread without
+                    // touching the already destroyed channel.
+                    remaining.push_back(std::move(channel));
+                    continue;
+                }
             }
             channel.reset();
         }
@@ -503,13 +588,13 @@ class RealHcommAdapter final : public HcommAdapter {
             int32_t rc = 0;
             if (xfer.op == Op::kWrite) {
                 rc = HcommWriteNbiOnThread(
-                    0, real->handle(),
+                    real->thread(), real->handle(),
                     reinterpret_cast<void*>(xfer.remote_addr),
                     reinterpret_cast<const void*>(xfer.local_addr),
                     xfer.length);
             } else {
                 rc = HcommReadNbiOnThread(
-                    0, real->handle(),
+                    real->thread(), real->handle(),
                     reinterpret_cast<void*>(xfer.local_addr),
                     reinterpret_cast<const void*>(xfer.remote_addr),
                     xfer.length);
@@ -532,7 +617,8 @@ class RealHcommAdapter final : public HcommAdapter {
         if (real == nullptr || !real->valid()) {
             return Status::InvalidArgument("invalid channel" LOC_MARK);
         }
-        const int32_t rc = HcommChannelDrainOnThread(0, real->handle());
+        const int32_t rc =
+            HcommChannelDrainOnThread(real->thread(), real->handle());
         if (rc != kHcommOk) {
             // No drain guarantee: tokens stay queued and buffers must not be
             // released.
@@ -551,7 +637,8 @@ class RealHcommAdapter final : public HcommAdapter {
         if (real == nullptr || !real->valid()) {
             return Status::InvalidArgument("invalid channel" LOC_MARK);
         }
-        const int32_t rc = HcommChannelFenceOnThread(0, real->handle());
+        const int32_t rc =
+            HcommChannelFenceOnThread(real->thread(), real->handle());
         if (rc != kHcommOk) return mapError("HcommChannelFenceOnThread", rc);
         return Status::OK();
     }

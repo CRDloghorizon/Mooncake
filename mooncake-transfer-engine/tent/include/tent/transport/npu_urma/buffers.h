@@ -36,10 +36,10 @@ namespace mooncake::tent::npu_urma {
 
 // Published in BufferDesc::transport_attrs[TransportType::NPU_URMA].
 //
-// Remote memory handles are NOT part of this metadata: the built-in host CPU
-// URMA channel exchanges every memory registered on the endpoint during its
-// own handshake (exchangeAllMems), so a peer addresses a buffer by its
-// published address alone.
+// Remote memory handles are NOT part of this metadata: the built-in URMA
+// channel exchanges every memory registered on the endpoint during its own
+// handshake (exchangeAllMems), so a peer addresses a buffer by its published
+// address alone.
 struct NpuUrmaBufferMetadata {
     static constexpr uint32_t kSchemaVersion = 1;
 

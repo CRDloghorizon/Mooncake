@@ -33,7 +33,7 @@ namespace mooncake::tent::npu_urma {
 // hcomm has no per-context completion queue, so a context owns only the
 // endpoint handle, its listen port and the inflight accounting used by path
 // selection. Device-generation validation is implicit: HcommEndpointCreate
-// fails on generations that do not support a host CPU UB CTP endpoint.
+// fails on generations that do not support the endpoint.
 class NpuUrmaContext final
     : public std::enable_shared_from_this<NpuUrmaContext> {
    public:

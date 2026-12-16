@@ -51,8 +51,8 @@ struct NpuUrmaParams {
     // channelName prefix; the pair-sorted endpoint paths are appended so both
     // peers derive the same name.
     std::string channel_name_prefix{"tent"};
-    // 0 keeps the hcomm defaults. A host CPU channel requires
-    // scq_depth >= 4 * sq_depth when both are set.
+    // 0 keeps the hcomm defaults. When both are set, the host CPU engine
+    // requires scq_depth >= 4 * sq_depth.
     uint32_t sq_depth{0};
     uint32_t scq_depth{0};
     uint32_t qos{kQosUnset};
