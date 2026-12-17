@@ -8,6 +8,15 @@ if(USE_NPU_URMA)
   # toolchain still succeeds.
   if(HCOMM_INCLUDE_DIR)
     target_include_directories(tent_xport_npu_urma PRIVATE ${HCOMM_INCLUDE_DIR})
+    # hcomm_primitives.h pulls acl/acl_rt.h and securec.h from the toolkit
+    # include root, which is the parent of the hcomm directory in a CANN
+    # install.
+    get_filename_component(_HCOMM_TOOLKIT_INCLUDE_DIR "${HCOMM_INCLUDE_DIR}"
+                           DIRECTORY)
+    if(EXISTS "${_HCOMM_TOOLKIT_INCLUDE_DIR}/acl/acl_rt.h")
+      target_include_directories(tent_xport_npu_urma
+                                 PRIVATE "${_HCOMM_TOOLKIT_INCLUDE_DIR}")
+    endif()
     target_compile_definitions(tent_xport_npu_urma PRIVATE TENT_HAS_REAL_HCOMM=1)
     if(HCOMM_LIBRARY)
       target_link_libraries(tent_xport_npu_urma PUBLIC ${HCOMM_LIBRARY})
@@ -20,6 +29,13 @@ if(USE_NPU_URMA)
     if(HCOMM_LIBRARY)
       get_filename_component(HCOMM_LIBRARY_DIR "${HCOMM_LIBRARY}" DIRECTORY)
       list(INSERT HCOMM_SEC_HINTS 0 "${HCOMM_LIBRARY_DIR}")
+    endif()
+    if(HCOMM_INCLUDE_DIR)
+      # <toolkit>/aarch64-linux/include/hcomm -> <toolkit>/aarch64-linux/lib64
+      get_filename_component(_HCOMM_INC_PARENT "${HCOMM_INCLUDE_DIR}/.."
+                             ABSOLUTE)
+      list(APPEND HCOMM_SEC_HINTS "${_HCOMM_INC_PARENT}/lib64"
+           "${_HCOMM_INC_PARENT}/../lib64")
     endif()
     find_library(HCOMM_SEC_LIBRARY NAMES c_sec PATHS ${HCOMM_SEC_HINTS})
     if(HCOMM_SEC_LIBRARY)

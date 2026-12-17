@@ -130,7 +130,9 @@ if(USE_NPU_URMA_MOCK AND NOT USE_NPU_URMA)
   message(FATAL_ERROR "USE_NPU_URMA_MOCK requires USE_NPU_URMA=ON")
 endif()
 # Point these at the hcomm installation to build the real adapter; without
-# them the transport compiles to an unavailable stub.
+# them the transport compiles to an unavailable stub. When left empty they
+# are resolved from the CANN environment exported by set_env.sh (see
+# FindHcomm.cmake); pass them explicitly to override.
 set(HCOMM_INCLUDE_DIR
     ""
     CACHE PATH "hcomm public header directory (hcomm_res.h)")
@@ -178,6 +180,7 @@ endif()
 
 if(USE_NPU_URMA)
   add_compile_definitions(USE_NPU_URMA)
+  include(${CMAKE_CURRENT_LIST_DIR}/FindHcomm.cmake)
   message(STATUS "npu_urma transport is enabled")
 endif()
 
