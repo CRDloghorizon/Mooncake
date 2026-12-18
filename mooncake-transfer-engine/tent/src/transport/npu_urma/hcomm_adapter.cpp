@@ -590,27 +590,49 @@ class RealHcommAdapter final : public HcommAdapter {
             }
         }
 
+        // Host CPU uses NBI with thread == 0; AICPU_TS implements the
+        // non-NBI OnThread operations with the allocated thread handle.
+        const bool host_channel = real->thread() == 0;
         std::lock_guard<std::mutex> lock(real->mutex());
         for (const auto& xfer : xfers) {
             int32_t rc = 0;
             if (xfer.op == Op::kWrite) {
-                rc = HcommWriteNbiOnThread(
-                    real->thread(), real->handle(),
-                    reinterpret_cast<void*>(xfer.remote_addr),
-                    reinterpret_cast<const void*>(xfer.local_addr),
-                    xfer.length);
+                if (host_channel) {
+                    rc = HcommWriteNbiOnThread(
+                        real->thread(), real->handle(),
+                        reinterpret_cast<void*>(xfer.remote_addr),
+                        reinterpret_cast<const void*>(xfer.local_addr),
+                        xfer.length);
+                } else {
+                    rc = HcommWriteOnThread(
+                        real->thread(), real->handle(),
+                        reinterpret_cast<void*>(xfer.remote_addr),
+                        reinterpret_cast<const void*>(xfer.local_addr),
+                        xfer.length);
+                }
             } else {
-                rc = HcommReadNbiOnThread(
-                    real->thread(), real->handle(),
-                    reinterpret_cast<void*>(xfer.local_addr),
-                    reinterpret_cast<const void*>(xfer.remote_addr),
-                    xfer.length);
+                if (host_channel) {
+                    rc = HcommReadNbiOnThread(
+                        real->thread(), real->handle(),
+                        reinterpret_cast<void*>(xfer.local_addr),
+                        reinterpret_cast<const void*>(xfer.remote_addr),
+                        xfer.length);
+                } else {
+                    rc = HcommReadOnThread(
+                        real->thread(), real->handle(),
+                        reinterpret_cast<void*>(xfer.local_addr),
+                        reinterpret_cast<const void*>(xfer.remote_addr),
+                        xfer.length);
+                }
             }
             if (rc != kHcommOk) {
                 // `posted` is the accepted prefix; those transfers must still
                 // be completed through poll().
-                return mapError("HcommWriteNbiOnThread/HcommReadNbiOnThread",
-                                rc);
+                return mapError(
+                    host_channel
+                        ? "HcommWriteNbiOnThread/HcommReadNbiOnThread"
+                        : "HcommWriteOnThread/HcommReadOnThread",
+                    rc);
             }
             ++posted;
             real->tokens().push_back(xfer.token);
