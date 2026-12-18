@@ -129,16 +129,9 @@ option(
 if(USE_NPU_URMA_MOCK AND NOT USE_NPU_URMA)
   message(FATAL_ERROR "USE_NPU_URMA_MOCK requires USE_NPU_URMA=ON")
 endif()
-# Point these at the hcomm installation to build the real adapter; without
-# them the transport compiles to an unavailable stub. When left empty they
-# are resolved from the CANN environment exported by set_env.sh (see
-# FindHcomm.cmake); pass them explicitly to override.
-set(HCOMM_INCLUDE_DIR
-    ""
-    CACHE PATH "hcomm public header directory (hcomm_res.h)")
-set(HCOMM_LIBRARY
-    ""
-    CACHE STRING "hcomm library to link for the real adapter")
+# The real adapter is located exclusively from the CANN package selected by
+# sourcing its set_env.sh. FindHcomm.cmake reads ASCEND_HOME_PATH and does not
+# accept standalone hcomm path overrides. Mock-only builds may omit CANN.
 option(USE_SUNRISE
        "option for enabling gpu features for Sunrise GPU with Tang runtime" OFF)
 option(USE_ENFLAME

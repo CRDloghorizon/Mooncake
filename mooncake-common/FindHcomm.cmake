@@ -1,97 +1,95 @@
 # Resolves hcomm headers and library for the TENT NPU URMA transport.
-#
-# HCOMM_INCLUDE_DIR and HCOMM_LIBRARY may be passed explicitly. When left
-# empty they are resolved from the CANN environment exported by set_env.sh
-# (ASCEND_HOME_PATH, ASCEND_TOOLKIT_HOME, ASCEND_OPP_PATH, ...), so an
-# installation under a custom prefix is found without extra flags. The
-# default paths are only a last resort, after the environment variables.
+# Locate the real adapter only inside the CANN package selected by set_env.sh.
+# No standalone HCOMM_* overrides, architecture guesses, or system fallbacks.
+foreach(_hcomm_var
+        HCOMM_INCLUDE_DIR
+        HCOMM_LIBRARY
+        HCOMM_ACL_INCLUDE_DIR
+        HCOMM_SECUREC_INCLUDE_DIR
+        HCOMM_SEC_LIBRARY)
+  unset(${_hcomm_var} CACHE)
+  unset(${_hcomm_var})
+endforeach()
 
-set(_hcomm_roots "")
-if(DEFINED ENV{HCOMM_ROOT} AND NOT "$ENV{HCOMM_ROOT}" STREQUAL "")
-  list(APPEND _hcomm_roots "$ENV{HCOMM_ROOT}")
+if(NOT DEFINED ENV{ASCEND_HOME_PATH} OR "$ENV{ASCEND_HOME_PATH}" STREQUAL "")
+  if(USE_NPU_URMA_MOCK)
+    message(STATUS "ASCEND_HOME_PATH is not set; building the mock and "
+                   "unavailable real hcomm adapters only")
+    return()
+  endif()
+  message(FATAL_ERROR
+          "The real npu_urma adapter requires the CANN environment. Source "
+          "the set_env.sh from the CANN package being tested so that "
+          "ASCEND_HOME_PATH identifies that package root.")
 endif()
-foreach(_hcomm_env_var
-        ASCEND_HOME_PATH
-        ASCEND_TOOLKIT_HOME
-        ASCEND_CANN_PACKAGE_PATH
-        ASCEND_AICPU_PATH)
-  if(DEFINED ENV{${_hcomm_env_var}}
-     AND NOT "$ENV{${_hcomm_env_var}}" STREQUAL "")
-    list(APPEND _hcomm_roots "$ENV{${_hcomm_env_var}}")
+
+set(_HCOMM_CANN_ROOT "$ENV{ASCEND_HOME_PATH}")
+if(NOT IS_DIRECTORY "${_HCOMM_CANN_ROOT}")
+  message(FATAL_ERROR "ASCEND_HOME_PATH is not a directory: "
+                      "${_HCOMM_CANN_ROOT}")
+endif()
+get_filename_component(_HCOMM_CANN_ROOT "${_HCOMM_CANN_ROOT}" REALPATH)
+if(NOT EXISTS "${_HCOMM_CANN_ROOT}/set_env.sh")
+  message(FATAL_ERROR "ASCEND_HOME_PATH does not identify a CANN package "
+                      "root: ${_HCOMM_CANN_ROOT}/set_env.sh is missing")
+endif()
+
+function(_hcomm_require_one description filename path_regex output_var)
+  file(GLOB_RECURSE _candidates LIST_DIRECTORIES false
+       "${_HCOMM_CANN_ROOT}/${filename}")
+  if(NOT "${path_regex}" STREQUAL "")
+    list(FILTER _candidates INCLUDE REGEX "${path_regex}")
+  endif()
+
+  # A package may expose the same file through more than one symlink.
+  set(_real_candidates "")
+  foreach(_candidate IN LISTS _candidates)
+    get_filename_component(_real_candidate "${_candidate}" REALPATH)
+    list(APPEND _real_candidates "${_real_candidate}")
+  endforeach()
+  list(REMOVE_DUPLICATES _real_candidates)
+  set(_candidates "${_real_candidates}")
+
+  list(LENGTH _candidates _candidate_count)
+  if(NOT _candidate_count EQUAL 1)
+    set(_candidate_text "<none>")
+    if(_candidates)
+      string(JOIN "\n  " _candidate_text ${_candidates})
+    endif()
+    message(FATAL_ERROR
+            "Expected exactly one ${description} under CANN package "
+            "${_HCOMM_CANN_ROOT}; found ${_candidate_count}:\n  "
+            "${_candidate_text}")
+  endif()
+  list(GET _candidates 0 _result)
+  set(${output_var} "${_result}" PARENT_SCOPE)
+endfunction()
+
+_hcomm_require_one("hcomm public header" hcomm_primitives.h
+                   "/include/hcomm/hcomm_primitives\\.h$" _HCOMM_HEADER)
+get_filename_component(HCOMM_INCLUDE_DIR "${_HCOMM_HEADER}" DIRECTORY)
+foreach(_required_header hcomm_channel.h hcomm_res.h hcomm_res_defs.h)
+  if(NOT EXISTS "${HCOMM_INCLUDE_DIR}/${_required_header}")
+    message(FATAL_ERROR "Incomplete hcomm headers: "
+                        "${HCOMM_INCLUDE_DIR}/${_required_header} is missing")
   endif()
 endforeach()
-if(DEFINED ENV{ASCEND_OPP_PATH} AND NOT "$ENV{ASCEND_OPP_PATH}" STREQUAL "")
-  get_filename_component(_hcomm_opp_root "$ENV{ASCEND_OPP_PATH}" DIRECTORY)
-  list(APPEND _hcomm_roots "${_hcomm_opp_root}")
-endif()
-list(APPEND _hcomm_roots
-     /usr/local/Ascend/cann
-     /usr/local/Ascend/latest
-     /usr/local/Ascend/ascend-toolkit/latest
-     /usr/local/Ascend/hcomm
-     /usr/local/hcomm)
-list(REMOVE_DUPLICATES _hcomm_roots)
 
-# The headers sit under <toolkit>/include/hcomm in a CANN install,
-# <hcomm_root>/include in a standalone hcomm tree, and directly under
-# <toolkit>/include in older layouts.
-set(_hcomm_include_suffixes
-    include/hcomm
-    aarch64-linux/include/hcomm
-    x86_64-linux/include/hcomm
-    cann/include/hcomm
-    cann/aarch64-linux/include/hcomm
-    cann/x86_64-linux/include/hcomm
-    include
-    aarch64-linux/include
-    x86_64-linux/include
-    hcomm/include)
+_hcomm_require_one("ACL runtime header" acl_rt.h
+                   "/include/acl/acl_rt\\.h$" _HCOMM_ACL_HEADER)
+get_filename_component(_HCOMM_ACL_DIR "${_HCOMM_ACL_HEADER}" DIRECTORY)
+get_filename_component(HCOMM_ACL_INCLUDE_DIR "${_HCOMM_ACL_DIR}" DIRECTORY)
 
-if(NOT HCOMM_INCLUDE_DIR)
-  find_path(
-    _HCOMM_INCLUDE_DIR_AUTO
-    NAMES hcomm_res.h
-    PATHS ${_hcomm_roots}
-    PATH_SUFFIXES ${_hcomm_include_suffixes}
-    NO_DEFAULT_PATH)
-  if(_HCOMM_INCLUDE_DIR_AUTO)
-    set(HCOMM_INCLUDE_DIR
-        "${_HCOMM_INCLUDE_DIR_AUTO}"
-        CACHE PATH "hcomm public header directory (hcomm_res.h)" FORCE)
-  endif()
-endif()
+_hcomm_require_one("securec header" securec.h "" _HCOMM_SECUREC_HEADER)
+get_filename_component(HCOMM_SECUREC_INCLUDE_DIR
+                       "${_HCOMM_SECUREC_HEADER}" DIRECTORY)
 
-if(NOT HCOMM_LIBRARY)
-  find_library(
-    _HCOMM_LIBRARY_AUTO
-    NAMES hcomm
-    PATHS ${_hcomm_roots}
-    PATH_SUFFIXES
-      lib64
-      aarch64-linux/lib64
-      x86_64-linux/lib64
-      cann/lib64
-      cann/aarch64-linux/lib64
-      cann/x86_64-linux/lib64
-      hcomm/lib64
-    NO_DEFAULT_PATH)
-  if(_HCOMM_LIBRARY_AUTO)
-    set(HCOMM_LIBRARY
-        "${_HCOMM_LIBRARY_AUTO}"
-        CACHE STRING "hcomm library to link for the real adapter" FORCE)
-  endif()
-endif()
+_hcomm_require_one("libhcomm.so" libhcomm.so "" HCOMM_LIBRARY)
+_hcomm_require_one("libc_sec.so" libc_sec.so "" HCOMM_SEC_LIBRARY)
 
-if(HCOMM_INCLUDE_DIR AND HCOMM_LIBRARY)
-  message(STATUS "Found hcomm: ${HCOMM_INCLUDE_DIR}, ${HCOMM_LIBRARY}")
-elseif(HCOMM_INCLUDE_DIR)
-  message(STATUS "Found hcomm headers: ${HCOMM_INCLUDE_DIR}; hcomm library not "
-                 "found, pass -DHCOMM_LIBRARY=<libhcomm.so>")
-elseif(HCOMM_LIBRARY)
-  message(STATUS "Found hcomm library: ${HCOMM_LIBRARY}; hcomm headers not "
-                 "found, pass -DHCOMM_INCLUDE_DIR=<hcomm include dir>")
-else()
-  message(STATUS "hcomm not found; pass -DHCOMM_INCLUDE_DIR=... and "
-                 "-DHCOMM_LIBRARY=... or source the CANN set_env.sh; the "
-                 "npu_urma transport builds its unavailable stub")
-endif()
+message(STATUS "CANN package: ${_HCOMM_CANN_ROOT}")
+message(STATUS "Found hcomm headers: ${HCOMM_INCLUDE_DIR}")
+message(STATUS "Found hcomm library: ${HCOMM_LIBRARY}")
+message(STATUS "Found CANN ACL headers: ${HCOMM_ACL_INCLUDE_DIR}")
+message(STATUS "Found securec headers: ${HCOMM_SECUREC_INCLUDE_DIR}")
+message(STATUS "Found securec library: ${HCOMM_SEC_LIBRARY}")
