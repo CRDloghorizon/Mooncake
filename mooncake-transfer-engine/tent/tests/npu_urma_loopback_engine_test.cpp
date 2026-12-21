@@ -214,6 +214,30 @@ TEST_F(NpuUrmaLoopbackEngineTest, OutOfRangeTargetFails) {
     EXPECT_EQ(npu_urma::mock::loopbackStats().bytes, 0u);
 }
 
+TEST(NpuUrmaDriverProbeTest, UrmaAdminLookupIncludesSystemPathsAndPath) {
+    const auto& commands = npu_urma::UrmaAdminShowCommands();
+    ASSERT_EQ(commands.size(), 5u);
+    EXPECT_EQ(commands[0], "/usr/local/sbin/urma_admin show 2>/dev/null");
+    EXPECT_EQ(commands[1], "/usr/local/bin/urma_admin show 2>/dev/null");
+    EXPECT_EQ(commands[2], "/usr/sbin/urma_admin show 2>/dev/null");
+    EXPECT_EQ(commands[3], "/usr/bin/urma_admin show 2>/dev/null");
+    EXPECT_EQ(commands[4], "urma_admin show 2>/dev/null");
+}
+
+TEST(NpuUrmaDriverProbeTest, ParsesActiveHostRoutePgEid) {
+    const std::string output =
+        "num ubep_dev tp_type eid link\n"
+        "--- ---------------- -------- ------------------------------- --------\n"
+        "16 udmac1d1e5 UB eid0 "
+        "0000:0000:007f:0500:0010:0000:df0a:6b03 ACTIVE\n";
+    const auto entries = npu_urma::ParseUrmaAdminOutput(output);
+    ASSERT_EQ(entries.size(), 1u);
+    EXPECT_EQ(entries[0].device_name, "udmac1d1e5");
+    EXPECT_EQ(entries[0].eid_hex, "000000000000007f050000100000df0a6b03");
+    EXPECT_TRUE(entries[0].is_port_group);
+    EXPECT_TRUE(entries[0].link_up);
+}
+
 TEST(NpuUrmaDriverProbeTest, ResolveMeshDieIdFromTopo) {
     npu_urma::TopoData topo;
     npu_urma::TopoLink clos;

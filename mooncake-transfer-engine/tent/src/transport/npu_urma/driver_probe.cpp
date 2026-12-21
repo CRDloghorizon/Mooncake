@@ -686,11 +686,9 @@ Status probeHostEdges(const DriverSymbols& symbols,
                       const ProbeOptions& options,
                       std::vector<DiscoveredEndpoint>& endpoints,
                       ProbeReport* report) {
-    // Only the two /usr/local installation locations are supported.
     std::string output;
-    for (const char* candidate :
-         {"/usr/local/sbin/urma_admin", "/usr/local/bin/urma_admin"}) {
-        output = readCommandOutput(std::string(candidate) + " show 2>/dev/null");
+    for (const auto& command : UrmaAdminShowCommands()) {
+        output = readCommandOutput(command);
         if (!output.empty()) break;
     }
     if (output.empty()) {
@@ -1250,6 +1248,17 @@ Status GenerateD2DEdges(const D2DEdgeInput& input,
         }
     }
     return Status::OK();
+}
+
+const std::vector<std::string>& UrmaAdminShowCommands() {
+    static const std::vector<std::string> commands = {
+        "/usr/local/sbin/urma_admin show 2>/dev/null",
+        "/usr/local/bin/urma_admin show 2>/dev/null",
+        "/usr/sbin/urma_admin show 2>/dev/null",
+        "/usr/bin/urma_admin show 2>/dev/null",
+        "urma_admin show 2>/dev/null",
+    };
+    return commands;
 }
 
 std::vector<HostEidEntry> ParseUrmaAdminOutput(const std::string& text) {

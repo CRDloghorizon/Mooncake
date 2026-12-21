@@ -257,6 +257,10 @@ struct HostEidEntry {
     bool link_up{false};
 };
 
+// Ordered `urma_admin show` commands. Standard installation paths are tried
+// before the PATH lookup.
+const std::vector<std::string>& UrmaAdminShowCommands();
+
 // Parses `urma_admin show` output. Rows look like
 //   0 udmac0d1e2 UB eid0 0000:0000:003f:0200:0010:0000:df08:0b00 ACTIVE
 // Header rows, separator rows and rows without an eid are skipped.
