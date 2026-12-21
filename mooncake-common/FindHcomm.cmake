@@ -34,41 +34,24 @@ if(NOT EXISTS "${_HCOMM_CANN_ROOT}/set_env.sh")
                       "root: ${_HCOMM_CANN_ROOT}/set_env.sh is missing")
 endif()
 
-function(_hcomm_require_one description filename path_regex output_var)
+# Match HIXL's package layout first: include/ and lib64 below the sourced CANN
+# root. Recursive discovery is only a fallback for packages with another layout.
+function(_hcomm_find_file description filename path_regex output_var)
+  foreach(_preferred_dir IN LISTS ARGN)
+    if(EXISTS "${_preferred_dir}/${filename}"
+       AND NOT IS_DIRECTORY "${_preferred_dir}/${filename}")
+      set(${output_var} "${_preferred_dir}/${filename}" PARENT_SCOPE)
+      return()
+    endif()
+  endforeach()
+
   file(GLOB_RECURSE _candidates LIST_DIRECTORIES false
        "${_HCOMM_CANN_ROOT}/${filename}")
   if(NOT "${path_regex}" STREQUAL "")
     list(FILTER _candidates INCLUDE REGEX "${path_regex}")
   endif()
 
-  # A package may expose the same file through more than one symlink.
-  set(_real_candidates "")
-  foreach(_candidate IN LISTS _candidates)
-    get_filename_component(_real_candidate "${_candidate}" REALPATH)
-    list(APPEND _real_candidates "${_real_candidate}")
-  endforeach()
-  list(REMOVE_DUPLICATES _real_candidates)
-  set(_candidates "${_real_candidates}")
-
-  list(LENGTH _candidates _candidate_count)
-  if(NOT _candidate_count EQUAL 1)
-    set(_candidate_text "<none>")
-    if(_candidates)
-      string(JOIN "\n  " _candidate_text ${_candidates})
-    endif()
-    message(FATAL_ERROR
-            "Expected exactly one ${description} under CANN package "
-            "${_HCOMM_CANN_ROOT}; found ${_candidate_count}:\n  "
-            "${_candidate_text}")
-  endif()
-  list(GET _candidates 0 _result)
-  set(${output_var} "${_result}" PARENT_SCOPE)
-endfunction()
-
-function(_hcomm_find_securec_header output_var)
-  file(GLOB_RECURSE _candidates LIST_DIRECTORIES false
-       "${_HCOMM_CANN_ROOT}/securec.h")
-
+  # Keep the package-visible path while suppressing duplicate symlink targets.
   set(_unique_candidates "")
   set(_seen_real_paths "")
   foreach(_candidate IN LISTS _candidates)
@@ -82,16 +65,21 @@ function(_hcomm_find_securec_header output_var)
 
   list(LENGTH _unique_candidates _candidate_count)
   if(_candidate_count EQUAL 0)
-    message(FATAL_ERROR "securec.h was not found under CANN package "
+    message(FATAL_ERROR "${description} was not found under CANN package "
                         "${_HCOMM_CANN_ROOT}")
   endif()
-
   list(SORT _unique_candidates)
+
   set(_selected "")
-  foreach(_candidate IN LISTS _unique_candidates)
-    get_filename_component(_candidate_dir "${_candidate}" DIRECTORY)
-    if(_candidate_dir STREQUAL "${HCOMM_ACL_INCLUDE_DIR}")
-      set(_selected "${_candidate}")
+  foreach(_preferred_dir IN LISTS ARGN)
+    foreach(_candidate IN LISTS _unique_candidates)
+      get_filename_component(_candidate_dir "${_candidate}" DIRECTORY)
+      if(_candidate_dir STREQUAL "${_preferred_dir}")
+        set(_selected "${_candidate}")
+        break()
+      endif()
+    endforeach()
+    if(NOT "${_selected}" STREQUAL "")
       break()
     endif()
   endforeach()
@@ -100,16 +88,17 @@ function(_hcomm_find_securec_header output_var)
   endif()
 
   if(_candidate_count GREATER 1)
-    set(_candidate_text "")
     string(JOIN "\n  " _candidate_text ${_unique_candidates})
-    message(STATUS "Multiple securec.h candidates found under CANN package; "
-                   "using ${_selected}. Candidates:\n  ${_candidate_text}")
+    message(STATUS "Multiple ${description} candidates found under CANN "
+                   "package; using ${_selected}. Candidates:\n  "
+                   "${_candidate_text}")
   endif()
   set(${output_var} "${_selected}" PARENT_SCOPE)
 endfunction()
 
-_hcomm_require_one("hcomm public header" hcomm_primitives.h
-                   "/include/hcomm/hcomm_primitives\\.h$" _HCOMM_HEADER)
+_hcomm_find_file("hcomm public header" hcomm_primitives.h
+                 "/include/hcomm/hcomm_primitives\\.h$" _HCOMM_HEADER
+                 "${_HCOMM_CANN_ROOT}/include/hcomm")
 get_filename_component(HCOMM_INCLUDE_DIR "${_HCOMM_HEADER}" DIRECTORY)
 foreach(_required_header hcomm_channel.h hcomm_res.h hcomm_res_defs.h)
   if(NOT EXISTS "${HCOMM_INCLUDE_DIR}/${_required_header}")
@@ -118,17 +107,22 @@ foreach(_required_header hcomm_channel.h hcomm_res.h hcomm_res_defs.h)
   endif()
 endforeach()
 
-_hcomm_require_one("ACL runtime header" acl_rt.h
-                   "/include/acl/acl_rt\\.h$" _HCOMM_ACL_HEADER)
+_hcomm_find_file("ACL runtime header" acl_rt.h
+                 "/include/acl/acl_rt\\.h$" _HCOMM_ACL_HEADER
+                 "${_HCOMM_CANN_ROOT}/include/acl")
 get_filename_component(_HCOMM_ACL_DIR "${_HCOMM_ACL_HEADER}" DIRECTORY)
 get_filename_component(HCOMM_ACL_INCLUDE_DIR "${_HCOMM_ACL_DIR}" DIRECTORY)
 
-_hcomm_find_securec_header(_HCOMM_SECUREC_HEADER)
+_hcomm_find_file("securec header" securec.h "" _HCOMM_SECUREC_HEADER
+                 "${HCOMM_ACL_INCLUDE_DIR}" "${_HCOMM_CANN_ROOT}/include")
 get_filename_component(HCOMM_SECUREC_INCLUDE_DIR
                        "${_HCOMM_SECUREC_HEADER}" DIRECTORY)
 
-_hcomm_require_one("libhcomm.so" libhcomm.so "" HCOMM_LIBRARY)
-_hcomm_require_one("libc_sec.so" libc_sec.so "" HCOMM_SEC_LIBRARY)
+_hcomm_find_file("libhcomm.so" libhcomm.so "" HCOMM_LIBRARY
+                 "${_HCOMM_CANN_ROOT}/lib64")
+get_filename_component(_HCOMM_LIBRARY_DIR "${HCOMM_LIBRARY}" DIRECTORY)
+_hcomm_find_file("libc_sec.so" libc_sec.so "" HCOMM_SEC_LIBRARY
+                 "${_HCOMM_CANN_ROOT}/lib64" "${_HCOMM_LIBRARY_DIR}")
 
 message(STATUS "CANN package: ${_HCOMM_CANN_ROOT}")
 message(STATUS "Found hcomm headers: ${HCOMM_INCLUDE_DIR}")
