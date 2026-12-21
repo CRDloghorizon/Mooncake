@@ -29,6 +29,8 @@
 #include "loopback_hcomm_adapter.h"
 #include "tent/common/config.h"
 #include "tent/common/types.h"
+#include "tent/transport/npu_urma/driver_probe.h"
+#include "tent/transport/npu_urma/edge_match.h"
 #include "tent/transfer_engine.h"
 
 namespace mooncake {
@@ -68,6 +70,13 @@ int waitBatch(TransferEngine& engine, BatchID batch, int timeout_ms = 20000) {
 
 uint8_t pattern(size_t i, size_t seed) {
     return static_cast<uint8_t>((i * 7 + seed * 131 + (i >> 12)) & 0xff);
+}
+
+std::string routeEid(uint8_t byte6) {
+    uint8_t raw[16]{};
+    raw[0] = 1;
+    raw[5] = byte6;
+    return npu_urma::EidToHex(raw);
 }
 
 class NpuUrmaLoopbackEngineTest : public ::testing::Test {
@@ -203,6 +212,87 @@ TEST_F(NpuUrmaLoopbackEngineTest, OutOfRangeTargetFails) {
     }
     (void)client_->freeBatch(batch);
     EXPECT_EQ(npu_urma::mock::loopbackStats().bytes, 0u);
+}
+
+TEST(NpuUrmaDriverProbeTest, ResolveMeshDieIdFromTopo) {
+    npu_urma::TopoData topo;
+    npu_urma::TopoLink clos;
+    clos.net_layer = 1;
+    clos.local_a = 3;
+    clos.local_a_ports = {"0/1"};
+    topo.links.push_back(clos);
+
+    npu_urma::TopoLink mesh;
+    mesh.net_layer = 0;
+    mesh.local_a = 1;
+    mesh.local_b = 3;
+    mesh.local_a_ports = {"0/2"};
+    mesh.local_b_ports = {"1/7"};
+    topo.links.push_back(mesh);
+
+    int32_t mesh_die_id = -1;
+    ASSERT_TRUE(
+        npu_urma::ResolveMeshDieIdFromTopo(topo, 3, mesh_die_id));
+    EXPECT_EQ(mesh_die_id, 1);
+    ASSERT_TRUE(
+        npu_urma::ResolveMeshDieIdFromTopo(topo, 1, mesh_die_id));
+    EXPECT_EQ(mesh_die_id, 0);
+    EXPECT_FALSE(
+        npu_urma::ResolveMeshDieIdFromTopo(topo, 2, mesh_die_id));
+}
+
+TEST(NpuUrmaDriverProbeTest, ServerHostRouteUsesNonMeshDie) {
+    const std::string die0 = routeEid(0x00);
+    const std::string die1 = routeEid(0x40);
+    std::map<unsigned int, std::vector<std::string>> groups;
+    groups[0] = {die0};
+    groups[1] = {die1};
+
+    std::string selected;
+    ASSERT_TRUE(npu_urma::SelectHostRemoteEid(groups, true, 0, selected));
+    EXPECT_EQ(selected, die1);
+    ASSERT_TRUE(npu_urma::SelectHostRemoteEid(groups, true, 1, selected));
+    EXPECT_EQ(selected, die0);
+
+    groups.erase(1);
+    EXPECT_FALSE(npu_urma::SelectHostRemoteEid(groups, true, 0, selected));
+}
+
+TEST(NpuUrmaDriverProbeTest, PodHostRouteUsesNonMeshDiePgEid) {
+    const std::string die0_pg = routeEid(0x30);
+    const std::string die1_pg = routeEid(0x70);
+    std::map<unsigned int, std::vector<std::string>> groups;
+    groups[0] = {routeEid(0x00), routeEid(0x01), die0_pg};
+    groups[1] = {routeEid(0x40), routeEid(0x41), die1_pg};
+
+    std::string selected;
+    ASSERT_TRUE(npu_urma::SelectHostRemoteEid(groups, false, 0, selected));
+    EXPECT_EQ(selected, die1_pg);
+    ASSERT_TRUE(npu_urma::SelectHostRemoteEid(groups, false, 1, selected));
+    EXPECT_EQ(selected, die0_pg);
+
+    groups.erase(1);
+    EXPECT_FALSE(npu_urma::SelectHostRemoteEid(groups, false, 0, selected));
+}
+
+TEST(NpuUrmaEdgeMatchTest, MixedUrmaRouteRequiresReciprocalEids) {
+    npu_urma::EdgeKey host;
+    host.comm_id = "host-eid";
+    host.dst_eid = "device-eid";
+    host.device_placement = false;
+    npu_urma::EdgeKey device;
+    device.comm_id = "device-eid";
+    device.dst_eid = "host-eid";
+    device.device_placement = true;
+    EXPECT_TRUE(npu_urma::EdgePairUsable(host, device));
+
+    auto wrong_peer = device;
+    wrong_peer.dst_eid = "other-device-eid";
+    EXPECT_FALSE(npu_urma::EdgePairUsable(host, wrong_peer));
+
+    auto missing_route = host;
+    missing_route.dst_eid.clear();
+    EXPECT_FALSE(npu_urma::EdgePairUsable(missing_route, device));
 }
 
 }  // namespace

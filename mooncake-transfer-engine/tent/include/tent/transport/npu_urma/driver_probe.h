@@ -205,6 +205,18 @@ std::string MakeDiePortKey(int32_t die_id, int32_t port);
 // non-negative; the whole string must be consumed.
 bool ParseDiePort(const std::string& port_str, int32_t& die_id, int32_t& port);
 
+// Resolves the fullmesh die of one NPU from the first port of its first
+// net_layer=0 topology link, matching the vendor host-route generator.
+bool ResolveMeshDieIdFromTopo(const TopoData& data, int32_t npu_id,
+                              int32_t& mesh_die_id);
+
+// Selects the unique host-route device EID on the non-mesh die. Server
+// products use a standalone non-PG EID; other products use the PG EID of a
+// 2 physical + 1 PG group. Groups are keyed by URMA device index.
+bool SelectHostRemoteEid(
+    const std::map<unsigned int, std::vector<std::string>>& eid_groups,
+    bool is_server, int32_t mesh_die_id, std::string& remote_eid);
+
 // Reads and parses a driver topology file.
 Status ParseTopoFile(const std::string& path, TopoData& data);
 

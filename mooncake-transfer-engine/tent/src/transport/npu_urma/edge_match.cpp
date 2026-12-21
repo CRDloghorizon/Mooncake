@@ -48,10 +48,17 @@ EdgeKey MakeEdgeKey(const DeviceMetadata& metadata) {
 }
 
 bool EdgeKeysMatch(const EdgeKey& local, const EdgeKey& remote) {
-    // The stored remote key carries its dst_eid where the query carries the
-    // local comm_id, so this single comparison is the address rule.
     const bool both_addressed =
         !remote.dst_eid.empty() && !local.comm_id.empty();
+    if (local.device_placement != remote.device_placement) {
+        // A mixed host/device pair is valid only on the exact URMA route:
+        // remote.dst_eid must name the endpoint described by local.comm_id.
+        return both_addressed && remote.dst_eid == local.comm_id &&
+               remote.plane == local.plane;
+    }
+
+    // The stored remote key carries its dst_eid where the query carries the
+    // local comm_id, so this single comparison is the address rule.
     const bool npu_hit = both_addressed &&
                          remote.dst_eid != local.comm_id &&
                          npuLocalIdsMatch(remote, local);

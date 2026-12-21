@@ -80,7 +80,7 @@ constexpr uint32_t kMainboardIdSp3 = 0x48;
 constexpr uint32_t kMainboardIdServerMin1 = 0x21;
 constexpr uint32_t kMainboardIdServerMax1 = 0x2B;
 constexpr uint32_t kMainboardIdServerMin2 = 0x40;
-constexpr uint32_t kMainboardIdServerMax2 = 0x42;
+constexpr uint32_t kMainboardIdServerMax2 = 0x46;
 // Only these server ids switch file on super_pod_type.
 constexpr uint32_t kMainboardIdServerType1 = 0x23;
 constexpr uint32_t kMainboardIdServer8Pmesh = 0x25;
@@ -351,6 +351,7 @@ struct DeviceRecord {
     std::string ub_device_name;
     std::vector<std::string> eid_hex_list;  // every non-zero EID
     std::map<std::string, uint32_t> eid_index_by_hex;
+    std::map<std::string, unsigned int> eid_urma_index_by_hex;
     int64_t super_pod_id{-1};
     int64_t server_index{-1};
     int64_t mainboard_id{-1};
@@ -418,6 +419,7 @@ void readEidList(const DriverSymbols& symbols, unsigned int dev_id,
             const std::string hex = EidToHex(entry.eid.raw);
             record.eid_hex_list.push_back(hex);
             record.eid_index_by_hex.emplace(hex, entry.eid_index);
+            record.eid_urma_index_by_hex.emplace(hex, index);
         }
     }
 }
@@ -635,20 +637,61 @@ Status probeDeviceEdges(const DriverSymbols& symbols,
     return Status::OK();
 }
 
-Status probeHostEdges(const ProbeOptions& options,
+bool isProductServer(uint32_t mainboard_id);
+
+bool selectHostRemoteEid(const DeviceRecord& record, int32_t mesh_die_id,
+                         std::string& remote_eid) {
+    if (record.mainboard_id < 0) return false;
+    std::map<unsigned int, std::vector<std::string>> groups;
+    for (const auto& hex : record.eid_hex_list) {
+        const auto index = record.eid_urma_index_by_hex.find(hex);
+        if (index == record.eid_urma_index_by_hex.end()) continue;
+        groups[index->second].push_back(hex);
+    }
+    return SelectHostRemoteEid(
+        groups, isProductServer(static_cast<uint32_t>(record.mainboard_id)),
+        mesh_die_id, remote_eid);
+}
+
+DiscoveredEndpoint makeHostRouteEndpoint(const DeviceRecord& record,
+                                         const std::string& comm_id,
+                                         const std::string& dst_eid,
+                                         bool host_placement) {
+    DiscoveredEndpoint endpoint;
+    endpoint.user_dev_id = record.user_id;
+    endpoint.logic_dev_id = record.logic_id;
+    endpoint.phy_dev_id = record.phy_id;
+    if (!HexToEid(comm_id, endpoint.eid)) return endpoint;
+    endpoint.eid_hex = EidToHex(endpoint.eid);
+    const auto index = record.eid_index_by_hex.find(comm_id);
+    endpoint.eid_index =
+        index == record.eid_index_by_hex.end() ? 0 : index->second;
+    endpoint.info = DecodeEid(endpoint.eid);
+    endpoint.dst_eid = dst_eid;
+    endpoint.matching_id = record.phy_id;
+    endpoint.super_pod_id = record.super_pod_id;
+    endpoint.server_id = record.server_index;
+    endpoint.mainboard_id = record.mainboard_id;
+    endpoint.host_placement = host_placement;
+    endpoint.ub_device_name = record.ub_device_name;
+    endpoint.topology_name =
+        host_placement
+            ? "npu_urma:host:" + record.ub_device_name
+            : "npu_urma:dev" + std::to_string(record.phy_id) +
+                  ":d2h:eid" + std::to_string(endpoint.eid_index);
+    return endpoint;
+}
+
+Status probeHostEdges(const DriverSymbols& symbols,
+                      const ProbeOptions& options,
                       std::vector<DiscoveredEndpoint>& endpoints,
                       ProbeReport* report) {
-    // urma_admin ships in either /usr/local/sbin or /usr/local/bin
-    // depending on the installation; fall back to PATH last.
+    // Only the two /usr/local installation locations are supported.
     std::string output;
     for (const char* candidate :
-         {"/usr/local/sbin/urma_admin", "/usr/local/bin/urma_admin",
-          "/usr/sbin/urma_admin", "/usr/bin/urma_admin"}) {
+         {"/usr/local/sbin/urma_admin", "/usr/local/bin/urma_admin"}) {
         output = readCommandOutput(std::string(candidate) + " show 2>/dev/null");
         if (!output.empty()) break;
-    }
-    if (output.empty()) {
-        output = readCommandOutput("urma_admin show 2>/dev/null");
     }
     if (output.empty()) {
         appendWarning(report,
@@ -662,28 +705,65 @@ Status probeHostEdges(const ProbeOptions& options,
         appendWarning(report, "urma_admin output has no usable EID row");
         return Status::OK();
     }
+    std::map<std::string, HostEidEntry> host_by_ub_name;
+    for (const auto& entry : entries) {
+        if (entry.is_port_group && entry.link_up) {
+            host_by_ub_name.emplace(entry.device_name, entry);
+        }
+    }
 
-    // One host edge per UDMA group that exposes a port-group EID: that is the
-    // address a peer device endpoint can target.
-    std::vector<std::string> seen_devices;
-    for (const HostEidEntry& entry : entries) {
-        if (!entry.is_port_group || !entry.link_up) continue;
-        if (std::find(seen_devices.begin(), seen_devices.end(),
-                      entry.device_name) != seen_devices.end()) {
+    std::vector<DeviceRecord> records;
+    CHECK_STATUS(collectDevices(symbols, report, records));
+    std::string topo_path = options.topo_path;
+    if (topo_path.empty()) {
+        for (const auto& record : records) {
+            if (record.mainboard_id < 0) continue;
+            topo_path = ResolveTopoFile(
+                static_cast<uint32_t>(record.mainboard_id),
+                record.super_pod_type, kDefaultTopoDir);
+            break;
+        }
+    }
+    if (topo_path.empty()) {
+        return Status::DeviceNotFound(
+            "no driver topology file matches this mainboard; set "
+            "MC_TENT_NPU_URMA_TOPO_PATH" LOC_MARK);
+    }
+    TopoData topo;
+    CHECK_STATUS(ParseTopoFile(topo_path, topo));
+
+    for (const auto& record : records) {
+        const auto host = host_by_ub_name.find(record.ub_device_name);
+        if (host == host_by_ub_name.end()) continue;
+        int32_t mesh_die_id = -1;
+        if (!ResolveMeshDieIdFromTopo(topo, record.phy_id, mesh_die_id)) {
+            appendWarning(report, "no fullmesh die for host-route device " +
+                                      record.ub_device_name);
             continue;
         }
-        seen_devices.push_back(entry.device_name);
+        std::string remote_eid;
+        if (!selectHostRemoteEid(record, mesh_die_id, remote_eid)) {
+            appendWarning(report, "no unique non-mesh-die host-route device "
+                                  "EID for " +
+                                      record.ub_device_name);
+            continue;
+        }
 
-        DiscoveredEndpoint endpoint;
-        if (!HexToEid(entry.eid_hex, endpoint.eid)) continue;
-        endpoint.eid_hex = EidToHex(endpoint.eid);
-        endpoint.info = DecodeEid(endpoint.eid);
-        endpoint.host_placement = true;
-        endpoint.ub_device_name = entry.device_name;
-        endpoint.topology_name = "npu_urma:host:" + entry.device_name;
-        if (!matchesFilter(options, endpoint)) continue;
-        endpoints.push_back(std::move(endpoint));
-        if (report != nullptr) ++report->host_edges;
+        // HIXL route_data: host local_eid -> device remote_eid, and the
+        // reciprocal device remote_eid -> host local_eid.
+        auto host_endpoint = makeHostRouteEndpoint(
+            record, host->second.eid_hex, remote_eid, true);
+        if (!host_endpoint.eid_hex.empty() && matchesFilter(options, host_endpoint)) {
+            endpoints.push_back(std::move(host_endpoint));
+            if (report != nullptr) ++report->host_edges;
+        }
+        auto device_endpoint = makeHostRouteEndpoint(
+            record, remote_eid, host->second.eid_hex, false);
+        if (!device_endpoint.eid_hex.empty() &&
+            matchesFilter(options, device_endpoint)) {
+            endpoints.push_back(std::move(device_endpoint));
+            if (report != nullptr) ++report->device_edges;
+        }
     }
     return Status::OK();
 }
@@ -866,6 +946,58 @@ bool ParseDiePort(const std::string& port_str, int32_t& die_id,
     } catch (const std::exception&) {
         return false;
     }
+}
+
+bool ResolveMeshDieIdFromTopo(const TopoData& data, int32_t npu_id,
+                              int32_t& mesh_die_id) {
+    for (const auto& link : data.links) {
+        if (link.net_layer != 0) continue;
+        const std::vector<std::string>* ports = nullptr;
+        if (link.local_a == npu_id) {
+            ports = &link.local_a_ports;
+        } else if (link.local_b == npu_id) {
+            ports = &link.local_b_ports;
+        } else {
+            continue;
+        }
+        if (ports->empty()) return false;
+        int32_t port = -1;
+        return ParseDiePort(ports->front(), mesh_die_id, port);
+    }
+    return false;
+}
+
+bool SelectHostRemoteEid(
+    const std::map<unsigned int, std::vector<std::string>>& eid_groups,
+    bool is_server, int32_t mesh_die_id, std::string& remote_eid) {
+    remote_eid.clear();
+    if (mesh_die_id < 0 || mesh_die_id > kTopoDieIdMax) return false;
+    const int32_t non_mesh_die = 1 - mesh_die_id;
+    std::vector<std::string> candidates;
+    for (const auto& [index, entries] : eid_groups) {
+        if (is_server) {
+            if (entries.size() != 1) continue;
+            uint8_t raw[kEidBytes]{};
+            if (!HexToEid(entries.front(), raw)) continue;
+            const EidInfo info = DecodeEid(raw);
+            if (info.die_id == non_mesh_die && !info.is_port_group) {
+                candidates.push_back(entries.front());
+            }
+            continue;
+        }
+        if (entries.size() != 3) continue;
+        for (const auto& hex : entries) {
+            uint8_t raw[kEidBytes]{};
+            if (!HexToEid(hex, raw)) continue;
+            const EidInfo info = DecodeEid(raw);
+            if (info.die_id == non_mesh_die && info.is_port_group) {
+                candidates.push_back(hex);
+            }
+        }
+    }
+    if (candidates.size() != 1) return false;
+    remote_eid = candidates.front();
+    return true;
 }
 
 Status ParseTopoFile(const std::string& path, TopoData& data) {
@@ -1186,7 +1318,7 @@ Status ProbeEndpoints(const ProbeOptions& options,
 
     CHECK_STATUS(probeDeviceEdges(symbols, resolved, endpoints, report));
     if (resolved.enable_host_endpoint) {
-        CHECK_STATUS(probeHostEdges(resolved, endpoints, report));
+        CHECK_STATUS(probeHostEdges(symbols, resolved, endpoints, report));
     }
 
     if (endpoints.empty()) {

@@ -32,8 +32,8 @@
 //     its comm_id, and the two must be equal;
 //   * a 16-card fullmesh names its peers by topo id ("npu:<id>") instead of by
 //     EID, and then the two edges must name each other's topo id;
-//   * placement must be equal, and so must the plane unless the placeholder
-//     rule already matched.
+//   * direct D2D edges require equal placement and plane; a mixed host/device
+//     URMA route requires complementary placement and reciprocal EIDs;
 //
 // The vendor matcher runs on the connect initiator only, because its server
 // resolves the pair from the client's request. Both TENT peers create their
