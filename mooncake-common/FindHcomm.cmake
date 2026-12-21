@@ -65,6 +65,49 @@ function(_hcomm_require_one description filename path_regex output_var)
   set(${output_var} "${_result}" PARENT_SCOPE)
 endfunction()
 
+function(_hcomm_find_securec_header output_var)
+  file(GLOB_RECURSE _candidates LIST_DIRECTORIES false
+       "${_HCOMM_CANN_ROOT}/securec.h")
+
+  set(_unique_candidates "")
+  set(_seen_real_paths "")
+  foreach(_candidate IN LISTS _candidates)
+    get_filename_component(_real_candidate "${_candidate}" REALPATH)
+    list(FIND _seen_real_paths "${_real_candidate}" _seen_index)
+    if(_seen_index EQUAL -1)
+      list(APPEND _seen_real_paths "${_real_candidate}")
+      list(APPEND _unique_candidates "${_candidate}")
+    endif()
+  endforeach()
+
+  list(LENGTH _unique_candidates _candidate_count)
+  if(_candidate_count EQUAL 0)
+    message(FATAL_ERROR "securec.h was not found under CANN package "
+                        "${_HCOMM_CANN_ROOT}")
+  endif()
+
+  list(SORT _unique_candidates)
+  set(_selected "")
+  foreach(_candidate IN LISTS _unique_candidates)
+    get_filename_component(_candidate_dir "${_candidate}" DIRECTORY)
+    if(_candidate_dir STREQUAL "${HCOMM_ACL_INCLUDE_DIR}")
+      set(_selected "${_candidate}")
+      break()
+    endif()
+  endforeach()
+  if("${_selected}" STREQUAL "")
+    list(GET _unique_candidates 0 _selected)
+  endif()
+
+  if(_candidate_count GREATER 1)
+    set(_candidate_text "")
+    string(JOIN "\n  " _candidate_text ${_unique_candidates})
+    message(STATUS "Multiple securec.h candidates found under CANN package; "
+                   "using ${_selected}. Candidates:\n  ${_candidate_text}")
+  endif()
+  set(${output_var} "${_selected}" PARENT_SCOPE)
+endfunction()
+
 _hcomm_require_one("hcomm public header" hcomm_primitives.h
                    "/include/hcomm/hcomm_primitives\\.h$" _HCOMM_HEADER)
 get_filename_component(HCOMM_INCLUDE_DIR "${_HCOMM_HEADER}" DIRECTORY)
@@ -80,7 +123,7 @@ _hcomm_require_one("ACL runtime header" acl_rt.h
 get_filename_component(_HCOMM_ACL_DIR "${_HCOMM_ACL_HEADER}" DIRECTORY)
 get_filename_component(HCOMM_ACL_INCLUDE_DIR "${_HCOMM_ACL_DIR}" DIRECTORY)
 
-_hcomm_require_one("securec header" securec.h "" _HCOMM_SECUREC_HEADER)
+_hcomm_find_securec_header(_HCOMM_SECUREC_HEADER)
 get_filename_component(HCOMM_SECUREC_INCLUDE_DIR
                        "${_HCOMM_SECUREC_HEADER}" DIRECTORY)
 
