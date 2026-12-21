@@ -65,10 +65,51 @@ if(USE_NPU_URMA)
       tent_xport_npu_urma PRIVATE
       TENT_NPU_URMA_AICPU_BUILD_JSON="${_TENT_NPU_URMA_AICPU_JSON}")
     add_dependencies(tent_xport_npu_urma tent_npu_urma_aicpu_kernel)
-    install(TARGETS tent_npu_urma_aicpu_kernel
-            LIBRARY DESTINATION lib/npu_urma)
+
+    set(_TENT_NPU_URMA_AICPU_PACKAGE
+        "${CMAKE_CURRENT_BINARY_DIR}/tent_npu_urma_aicpu.tar.gz")
+    set(_TENT_NPU_URMA_AICPU_PACKAGE_ROOT
+        "${CMAKE_CURRENT_BINARY_DIR}/aicpu_package")
+    add_custom_command(
+      OUTPUT "${_TENT_NPU_URMA_AICPU_PACKAGE}"
+      COMMAND ${CMAKE_COMMAND} -E rm -rf
+              "${_TENT_NPU_URMA_AICPU_PACKAGE_ROOT}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory
+              "${_TENT_NPU_URMA_AICPU_PACKAGE_ROOT}/aicpu_kernels_device"
+      COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tent_npu_urma_aicpu_kernel>
+              "${_TENT_NPU_URMA_AICPU_PACKAGE_ROOT}/aicpu_kernels_device/"
+      COMMAND ${CMAKE_COMMAND} -E tar czvf "${_TENT_NPU_URMA_AICPU_PACKAGE}"
+              --format=gnutar aicpu_kernels_device
+      WORKING_DIRECTORY "${_TENT_NPU_URMA_AICPU_PACKAGE_ROOT}"
+      DEPENDS tent_npu_urma_aicpu_kernel
+      COMMENT "Package the NPU URMA AICPU kernel for device loading")
+    add_custom_target(tent_npu_urma_aicpu_package
+                      DEPENDS "${_TENT_NPU_URMA_AICPU_PACKAGE}")
+    add_dependencies(tent_xport_npu_urma tent_npu_urma_aicpu_package)
+
+    # Device packages and their load registration belong to the sourced CANN
+    # installation, matching HIXL's opp/built-in layout.
+    install(FILES "${_TENT_NPU_URMA_AICPU_PACKAGE}"
+            DESTINATION "${_HCOMM_CANN_ROOT}/opp/built-in/op_impl/aicpu/kernel")
     install(FILES "${_TENT_NPU_URMA_AICPU_JSON}"
-            DESTINATION lib/npu_urma)
+            DESTINATION "${_HCOMM_CANN_ROOT}/opp/built-in/op_impl/aicpu/config")
+    install(CODE "
+      set(_load_ini \"${_HCOMM_CANN_ROOT}/conf/ascend_package_load.ini\")
+      if(NOT EXISTS \"\${_load_ini}\")
+        message(FATAL_ERROR \"CANN AICPU package config is missing: \${_load_ini}\")
+      endif()
+      file(READ \"\${_load_ini}\" _load_contents)
+      string(FIND \"\${_load_contents}\" \"name:tent_npu_urma_aicpu.tar.gz\"
+             _load_entry)
+      if(_load_entry EQUAL -1)
+        if(NOT EXISTS \"\${_load_ini}.tent_npu_urma.before\")
+          configure_file(\"\${_load_ini}\" \"\${_load_ini}.tent_npu_urma.before\"
+                         COPYONLY)
+        endif()
+        file(APPEND \"\${_load_ini}\"
+             \"\\nname:tent_npu_urma_aicpu.tar.gz\\ninstall_path:2\\noptional:true\\npackage_path:opp/built-in/op_impl/aicpu/kernel\\nload_as_per_soc:false\\n\")
+      endif()
+    ")
   endif()
 
   # Test-only loopback adapter. Its source lives under tests/ and is linked in

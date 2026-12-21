@@ -21,6 +21,7 @@
 
 #include <string>
 #include <vector>
+#include <cstdlib>
 
 #include "aicpu_params.h"
 
@@ -50,6 +51,12 @@ std::string moduleDirectory() {
 
 Status kernelJsonPath(std::string& path) {
     std::vector<std::string> candidates;
+    const char* cann_root = std::getenv("ASCEND_HOME_PATH");
+    if (cann_root != nullptr && cann_root[0] != '\0') {
+        candidates.push_back(std::string(cann_root) +
+                             "/opp/built-in/op_impl/aicpu/config/" +
+                             kKernelJsonName);
+    }
     const std::string module_dir = moduleDirectory();
     if (!module_dir.empty()) {
         candidates.push_back(module_dir + "/npu_urma/" + kKernelJsonName);
@@ -66,8 +73,8 @@ Status kernelJsonPath(std::string& path) {
         }
     }
     return Status::InternalError(
-        "NPU URMA AICPU kernel JSON is not installed; expected " +
-        std::string(kKernelJsonName) + " under lib/npu_urma" LOC_MARK);
+        "NPU URMA AICPU kernel JSON is not installed in the CANN opp config "
+        "directory or the build tree" LOC_MARK);
 }
 
 class ContextGuard {
