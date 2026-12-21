@@ -43,7 +43,8 @@
 // so every channel owns one thread handle from HcommThreadAlloc and every
 // operation is issued on it.
 //
-// No hcomm header is included here; only hcomm_adapter.cpp talks to hcomm.
+// No hcomm header is included here; hcomm_adapter.cpp and the AICPU kernel
+// are the only components that call hcomm.
 
 namespace mooncake {
 namespace tent {
@@ -102,6 +103,7 @@ struct EndpointSpec {
     uint32_t addr_type{kAddrTypeEid};
     uint8_t addr[16]{};  // EID raw bytes
     uint32_t loc_type{kLocTypeDevice};
+    int32_t user_dev_id{-1};
     uint32_t dev_phy_id{0};
     uint32_t super_dev_id{0};
     uint32_t server_idx{0};

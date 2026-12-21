@@ -25,6 +25,7 @@
 #include <vector>
 
 #ifdef TENT_HAS_REAL_HCOMM
+#include "aicpu_launcher.h"
 #include "hcomm_channel.h"
 #include "hcomm_primitives.h"
 #include "hcomm_res.h"
@@ -165,8 +166,9 @@ namespace {
 // keeps the entry alive for a later retry.
 class RealContext final : public Context {
    public:
-    RealContext(EndpointHandle handle, const EndpointDesc& desc)
-        : handle_(handle), desc_(desc) {}
+    RealContext(EndpointHandle handle, const EndpointDesc& desc,
+                int32_t user_dev_id)
+        : handle_(handle), desc_(desc), user_dev_id_(user_dev_id) {}
 
     [[nodiscard]] bool valid() const noexcept override {
         return handle_ != nullptr;
@@ -177,11 +179,13 @@ class RealContext final : public Context {
 
     [[nodiscard]] EndpointHandle handle() const noexcept { return handle_; }
     [[nodiscard]] const EndpointDesc& desc() const noexcept { return desc_; }
+    [[nodiscard]] int32_t userDevId() const noexcept { return user_dev_id_; }
     void setListenPort(uint16_t port) noexcept { port_ = port; }
 
    private:
     EndpointHandle handle_{nullptr};
     EndpointDesc desc_{};
+    int32_t user_dev_id_{-1};
     uint16_t port_{0};
 };
 
@@ -190,8 +194,13 @@ class RealContext final : public Context {
 // engine does, so every channel gets one from HcommThreadAlloc.
 class RealChannel final : public Channel {
    public:
-    RealChannel(ChannelHandle handle, ThreadHandle thread)
-        : handle_(handle), thread_(thread) {}
+    RealChannel(ChannelHandle handle, ThreadHandle thread,
+                int32_t user_dev_id = -1,
+                std::unique_ptr<AicpuLauncher> launcher = nullptr)
+        : handle_(handle),
+          thread_(thread),
+          user_dev_id_(user_dev_id),
+          launcher_(std::move(launcher)) {}
 
     [[nodiscard]] bool valid() const noexcept override { return handle_ != 0; }
     [[nodiscard]] uint64_t id() const noexcept override {
@@ -200,6 +209,15 @@ class RealChannel final : public Channel {
 
     [[nodiscard]] ChannelHandle handle() const noexcept { return handle_; }
     [[nodiscard]] ThreadHandle thread() const noexcept { return thread_; }
+    Status prepareLauncher() {
+        if (launcher_) return Status::OK();
+        auto launcher = std::make_unique<AicpuLauncher>();
+        auto status = launcher->initialize(user_dev_id_);
+        if (!status.ok()) return status;
+        launcher_ = std::move(launcher);
+        return Status::OK();
+    }
+    [[nodiscard]] AicpuLauncher& launcher() noexcept { return *launcher_; }
     // Once the native channel is gone only the thread handle is left, so a
     // retry must free the thread without destroying the channel again.
     [[nodiscard]] bool destroyed() const noexcept { return destroyed_; }
@@ -213,8 +231,10 @@ class RealChannel final : public Channel {
    private:
     ChannelHandle handle_{0};
     ThreadHandle thread_{0};
+    int32_t user_dev_id_{-1};
     bool destroyed_{false};
     std::mutex mutex_;
+    std::unique_ptr<AicpuLauncher> launcher_;
     // Submission order is the only completion order hcomm can express.
     std::deque<uint64_t> tokens_;
 };
@@ -293,7 +313,7 @@ class RealHcommAdapter final : public HcommAdapter {
         if (rc != kHcommOk || handle == nullptr) {
             return mapError("HcommEndpointCreate", rc);
         }
-        context = std::make_shared<RealContext>(handle, desc);
+        context = std::make_shared<RealContext>(handle, desc, spec.user_dev_id);
         return Status::OK();
     }
 
@@ -470,6 +490,18 @@ class RealHcommAdapter final : public HcommAdapter {
             }
         }
 
+        // HcommThreadAlloc requires the target ACL device context on the
+        // calling host thread. Keep the first channel's launcher alive across
+        // allocation; the remaining channel streams initialize lazily.
+        std::unique_ptr<AicpuLauncher> first_launcher;
+        if (engine == COMM_ENGINE_AICPU_TS) {
+            first_launcher = std::make_unique<AicpuLauncher>();
+            auto status = first_launcher->initialize(real->userDevId());
+            if (!status.ok()) return rollback(status);
+            status = first_launcher->makeCurrent();
+            if (!status.ok()) return rollback(status);
+        }
+
         // One thread per channel: a worker owns one channel of every endpoint
         // it posts on, so a channel is never used from two threads at once.
         // No notify is requested per thread, matching the vendor data plane.
@@ -484,8 +516,9 @@ class RealHcommAdapter final : public HcommAdapter {
 
         channels.reserve(channels.size() + handles.size());
         for (size_t i = 0; i < handles.size(); ++i) {
-            channels.push_back(
-                std::make_shared<RealChannel>(handles[i], threads[i]));
+            channels.push_back(std::make_shared<RealChannel>(
+                handles[i], threads[i], real->userDevId(),
+                i == 0 ? std::move(first_launcher) : nullptr));
         }
         LOG(INFO) << "NPU URMA channels created: engine="
                   << (engine == COMM_ENGINE_AICPU_TS ? "AICPU_TS" : "CPU")
@@ -590,49 +623,55 @@ class RealHcommAdapter final : public HcommAdapter {
             }
         }
 
-        // Host CPU uses NBI with thread == 0; AICPU_TS implements the
-        // non-NBI OnThread operations with the allocated thread handle.
-        const bool host_channel = real->thread() == 0;
+        // AICPU OnThread operations execute only inside the launched kernel.
+        // Synchronize and read the submission result before accepting a token;
+        // never hold the token lock across a launch or stream wait.
+        if (real->thread() != 0) {
+            auto status = real->prepareLauncher();
+            if (!status.ok()) return status;
+            for (const auto& xfer : xfers) {
+                int32_t rc = 0;
+                const AicpuOperation operation = xfer.op == Op::kWrite
+                                                     ? AicpuOperation::kWrite
+                                                     : AicpuOperation::kRead;
+                status = real->launcher().execute(
+                    operation, real->thread(), real->handle(), xfer.local_addr,
+                    xfer.remote_addr, xfer.length, rc);
+                if (!status.ok()) return status;
+                if (rc != kHcommOk) {
+                    return mapError("AICPU HcommWriteOnThread/HcommReadOnThread",
+                                    rc);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(real->mutex());
+                    real->tokens().push_back(xfer.token);
+                }
+                ++posted;
+            }
+            return Status::OK();
+        }
+
         std::lock_guard<std::mutex> lock(real->mutex());
         for (const auto& xfer : xfers) {
             int32_t rc = 0;
             if (xfer.op == Op::kWrite) {
-                if (host_channel) {
-                    rc = HcommWriteNbiOnThread(
-                        real->thread(), real->handle(),
-                        reinterpret_cast<void*>(xfer.remote_addr),
-                        reinterpret_cast<const void*>(xfer.local_addr),
-                        xfer.length);
-                } else {
-                    rc = HcommWriteOnThread(
-                        real->thread(), real->handle(),
-                        reinterpret_cast<void*>(xfer.remote_addr),
-                        reinterpret_cast<const void*>(xfer.local_addr),
-                        xfer.length);
-                }
+                rc = HcommWriteNbiOnThread(
+                    real->thread(), real->handle(),
+                    reinterpret_cast<void*>(xfer.remote_addr),
+                    reinterpret_cast<const void*>(xfer.local_addr),
+                    xfer.length);
             } else {
-                if (host_channel) {
-                    rc = HcommReadNbiOnThread(
-                        real->thread(), real->handle(),
-                        reinterpret_cast<void*>(xfer.local_addr),
-                        reinterpret_cast<const void*>(xfer.remote_addr),
-                        xfer.length);
-                } else {
-                    rc = HcommReadOnThread(
-                        real->thread(), real->handle(),
-                        reinterpret_cast<void*>(xfer.local_addr),
-                        reinterpret_cast<const void*>(xfer.remote_addr),
-                        xfer.length);
-                }
+                rc = HcommReadNbiOnThread(
+                    real->thread(), real->handle(),
+                    reinterpret_cast<void*>(xfer.local_addr),
+                    reinterpret_cast<const void*>(xfer.remote_addr),
+                    xfer.length);
             }
             if (rc != kHcommOk) {
                 // `posted` is the accepted prefix; those transfers must still
                 // be completed through poll().
-                return mapError(
-                    host_channel
-                        ? "HcommWriteNbiOnThread/HcommReadNbiOnThread"
-                        : "HcommWriteOnThread/HcommReadOnThread",
-                    rc);
+                return mapError("HcommWriteNbiOnThread/HcommReadNbiOnThread",
+                                rc);
             }
             ++posted;
             real->tokens().push_back(xfer.token);
@@ -646,8 +685,17 @@ class RealHcommAdapter final : public HcommAdapter {
         if (real == nullptr || !real->valid()) {
             return Status::InvalidArgument("invalid channel" LOC_MARK);
         }
-        const int32_t rc =
-            HcommChannelDrainOnThread(real->thread(), real->handle());
+        int32_t rc = 0;
+        if (real->thread() != 0) {
+            auto status = real->prepareLauncher();
+            if (!status.ok()) return status;
+            status = real->launcher().execute(AicpuOperation::kDrain,
+                                              real->thread(), real->handle(), 0,
+                                              0, 0, rc);
+            if (!status.ok()) return status;
+        } else {
+            rc = HcommChannelDrainOnThread(real->thread(), real->handle());
+        }
         if (rc != kHcommOk) {
             // No drain guarantee: tokens stay queued and buffers must not be
             // released.
@@ -666,8 +714,17 @@ class RealHcommAdapter final : public HcommAdapter {
         if (real == nullptr || !real->valid()) {
             return Status::InvalidArgument("invalid channel" LOC_MARK);
         }
-        const int32_t rc =
-            HcommChannelFenceOnThread(real->thread(), real->handle());
+        int32_t rc = 0;
+        if (real->thread() != 0) {
+            auto status = real->prepareLauncher();
+            if (!status.ok()) return status;
+            status = real->launcher().execute(AicpuOperation::kFence,
+                                              real->thread(), real->handle(), 0,
+                                              0, 0, rc);
+            if (!status.ok()) return status;
+        } else {
+            rc = HcommChannelFenceOnThread(real->thread(), real->handle());
+        }
         if (rc != kHcommOk) return mapError("HcommChannelFenceOnThread", rc);
         return Status::OK();
     }

@@ -4,6 +4,7 @@
 foreach(_hcomm_var
         HCOMM_INCLUDE_DIR
         HCOMM_LIBRARY
+        HCOMM_ASCENDCL_LIBRARY
         HCOMM_ACL_INCLUDE_DIR
         HCOMM_SECUREC_INCLUDE_DIR
         HCOMM_SEC_LIBRARY)
@@ -121,12 +122,15 @@ get_filename_component(HCOMM_SECUREC_INCLUDE_DIR
 _hcomm_find_file("libhcomm.so" libhcomm.so "" HCOMM_LIBRARY
                  "${_HCOMM_CANN_ROOT}/lib64")
 get_filename_component(_HCOMM_LIBRARY_DIR "${HCOMM_LIBRARY}" DIRECTORY)
+_hcomm_find_file("libascendcl.so" libascendcl.so "" HCOMM_ASCENDCL_LIBRARY
+                 "${_HCOMM_CANN_ROOT}/lib64" "${_HCOMM_LIBRARY_DIR}")
 _hcomm_find_file("libc_sec.so" libc_sec.so "" HCOMM_SEC_LIBRARY
                  "${_HCOMM_CANN_ROOT}/lib64" "${_HCOMM_LIBRARY_DIR}")
 
 message(STATUS "CANN package: ${_HCOMM_CANN_ROOT}")
 message(STATUS "Found hcomm headers: ${HCOMM_INCLUDE_DIR}")
 message(STATUS "Found hcomm library: ${HCOMM_LIBRARY}")
+message(STATUS "Found AscendCL library: ${HCOMM_ASCENDCL_LIBRARY}")
 message(STATUS "Found CANN ACL headers: ${HCOMM_ACL_INCLUDE_DIR}")
 message(STATUS "Found securec headers: ${HCOMM_SECUREC_INCLUDE_DIR}")
 message(STATUS "Found securec library: ${HCOMM_SEC_LIBRARY}")

@@ -768,6 +768,7 @@ EndpointSpec DiscoveredEndpoint::spec() const {
     result.addr_type = kAddrTypeEid;
     std::memcpy(result.addr, eid, sizeof(result.addr));
     result.loc_type = host_placement ? kLocTypeHost : kLocTypeDevice;
+    result.user_dev_id = user_dev_id;
     if (!host_placement) {
         result.dev_phy_id = phy_dev_id >= 0 ? static_cast<uint32_t>(phy_dev_id)
                                             : 0u;
