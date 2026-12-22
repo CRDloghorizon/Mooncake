@@ -529,11 +529,10 @@ Status NpuUrmaTransport::install(std::string& local_segment_name,
     }
     caps.dram_to_dram = true;
     caps.gpu_to_gpu = has_device;
-    // A device endpoint and a host endpoint are never the two ends of one
-    // wire: the vendor stack wires them through route entries, which this
-    // transport does not generate, so no cross-placement path can match.
+    // Host discovery publishes reciprocal host/device route entries. A mixed
+    // request still needs a matching route before a channel can be created.
     caps.dram_to_gpu = false;
-    caps.gpu_to_dram = false;
+    caps.gpu_to_dram = has_device;
 
     impl_->installed.store(true, std::memory_order_release);
     return Status::OK();

@@ -616,6 +616,82 @@ uint16_t getRpcServerPort() const;
 
 Returns the RPC server port for this engine instance.
 
+## NPU URMA D2RH Manual Example
+
+`transfer_engine_npu_urma_d2rh_perf` is a two-process, TENT-native example for
+an Ascend supernode. The initiator owns NPU device memory and the target owns
+remote Host DRAM. Its default `WRITE` workload measures Device-to-Remote-Host
+(D2RH) throughput through `tent::TransferEngine`; `READ` uses the same local and
+remote memory types in the reverse data direction.
+
+Build it on an Ascend Linux host with CANN, hcomm, and the Ascend Direct build
+dependencies:
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+cmake -S . -B build-npu-urma \
+  -DWITH_TE=ON -DUSE_TENT=ON -DUSE_NPU_URMA=ON \
+  -DUSE_ASCEND_DIRECT=ON -DBUILD_EXAMPLES=ON
+cmake --build build-npu-urma \
+  --target transfer_engine_npu_urma_d2rh_perf tent_npu_urma_aicpu_package -j
+cmake --install build-npu-urma
+```
+
+`USE_ASCEND_DIRECT=ON` supplies the Ascend Platform used to identify ACL device
+pointers. The example disables the Ascend Direct transport at runtime, so data
+uses only NPU URMA. The install step deploys the TENT AICPU package required by
+device endpoints. Use the same CANN and driver environment as the hardware
+first-check.
+
+The example discovers driver topology and requires exactly one reciprocal
+Host/Device route for `--device_logicid`. The initiator publishes only the
+Device host-route and the target publishes only its Host endpoint. Following
+the hardware first-check, the target must receive the **initiator's** ACL user
+device ID so that it selects the Host route reciprocal to the initiator Device
+route. Do not substitute the target's own device ID. The example does not accept
+hand-written EIDs or fall back to a D2D route. Both processes require `aclInit`
+and a valid ACL user device ID, including the Host endpoint process.
+
+Start the target first and copy the segment name from `TARGET_READY`:
+
+```bash
+BIN=build-npu-urma/mooncake-transfer-engine/example/transfer_engine_npu_urma_d2rh_perf
+$BIN --mode=target --local_ip=<target-ip> --device_logicid=<initiator-device> \
+  --batch_size=32 --max_block_size=16777216 --slice_size=65536
+```
+
+Run the initiator with the same buffer and slice parameters:
+
+```bash
+$BIN --mode=initiator --local_ip=<initiator-ip> \
+  --target_segment=<segment-from-TARGET_READY> \
+  --device_logicid=<initiator-device> --operation=write \
+  --start_block_size=4096 --max_block_size=16777216 --slice_size=65536 \
+  --batch_size=32 --warmup_iterations=4 --duration_ms=1000 --repetitions=5
+```
+
+Before measuring, the initiator performs a WRITE, reads the same remote Host
+range back into a separate device buffer, and verifies every payload byte.
+Failed, timed-out, or partially completed batches do not produce a bandwidth
+result. `RESULT` rows contain per-repetition throughput in decimal GB/s and
+binary GiB/s. `SUMMARY` rows contain median/min/max aggregate GB/s and median
+GiB/s. Warmup and initial channel establishment are excluded from the reported
+measurements.
+
+The two block-size experiments are distinct:
+
+- **Request sweep:** keep `--slice_size=65536` and vary `start_block_size` up to
+  `max_block_size` by powers of two. A large Request can contain many hcomm
+  slices.
+- **hcomm slice sweep:** restart both processes for each size and set
+  `--start_block_size=<size> --max_block_size=<size> --slice_size=<size>`.
+  Suggested sizes are 4096, 16384, 65536, 262144, 1048576, 4194304, and
+  16777216 bytes. The single-point result is labeled `sweep_type=hcomm_slice`.
+
+This is a manual hardware benchmark within the supported UB CTP supernode
+topology, not a CLOS benchmark. Mock loopback results are functional only and
+must not be used as bandwidth evidence.
+
 ## Type Reference
 
 ### Permission
@@ -655,6 +731,7 @@ enum TransportType {
     TCP,
     AscendDirect,
     SUNRISE_LINK,
+    NPU_URMA,
 };
 ```
 

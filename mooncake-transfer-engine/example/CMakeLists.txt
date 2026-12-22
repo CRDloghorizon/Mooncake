@@ -45,6 +45,14 @@ if(USE_ASCEND_DIRECT)
                         PUBLIC ascendcl transfer_engine)
 endif()
 
+if(USE_TENT AND USE_NPU_URMA AND USE_ASCEND_DIRECT)
+  add_executable(transfer_engine_npu_urma_d2rh_perf
+                 ${WORKSPACE}/transfer_engine_npu_urma_d2rh_perf.cpp)
+  target_link_libraries(
+    transfer_engine_npu_urma_d2rh_perf
+    PUBLIC tent_link_group ascendcl gflags::gflags glog::glog)
+endif()
+
 if(USE_ASCEND_HETEROGENEOUS)
   add_executable(
     transfer_engine_heterogeneous_ascend_perf_initiator
