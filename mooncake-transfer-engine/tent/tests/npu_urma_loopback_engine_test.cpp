@@ -233,7 +233,8 @@ TEST(NpuUrmaDriverProbeTest, ParsesActiveHostRoutePgEid) {
     const auto entries = npu_urma::ParseUrmaAdminOutput(output);
     ASSERT_EQ(entries.size(), 1u);
     EXPECT_EQ(entries[0].device_name, "udmac1d1e5");
-    EXPECT_EQ(entries[0].eid_hex, "000000000000007f050000100000df0a6b03");
+    ASSERT_EQ(entries[0].eid_hex.size(), 32u);
+    EXPECT_EQ(entries[0].eid_hex, "00000000007f050000100000df0a6b03");
     EXPECT_TRUE(entries[0].is_port_group);
     EXPECT_TRUE(entries[0].link_up);
 }

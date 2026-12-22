@@ -302,6 +302,15 @@ class RealHcommAdapter final : public HcommAdapter {
 
     Status openEndpoint(const EndpointSpec& spec,
                         ContextPtr& context) override {
+        // CpuUrmaEndpoint::Init calls hrtGetDevice for HOST as well as DEVICE.
+        // Keep the selected device current on the calling thread for hcomm.
+        const int32_t set_device_rc = aclrtSetDevice(spec.user_dev_id);
+        if (set_device_rc != ACL_SUCCESS) {
+            return Status::InternalError(
+                "aclrtSetDevice(" + std::to_string(spec.user_dev_id) +
+                ") failed, rc=" + std::to_string(set_device_rc) + LOC_MARK);
+        }
+
         EndpointDesc desc{};
         if (EndpointDescInit(&desc, 1) != kHcommOk) {
             return Status::InternalError("EndpointDescInit failed" LOC_MARK);
