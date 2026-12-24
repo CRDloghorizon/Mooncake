@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <memory>
@@ -43,6 +44,9 @@ DEFINE_uint64(block_size, 32768, "Block size for each transfer request");
 DEFINE_uint64(block_iteration, 10, "number of iterations of the block");
 DEFINE_bool(auto_discovery, false, "Enable auto discovery");
 DEFINE_uint64(device_logicid, 0, "The device logic ID of this machine");
+DEFINE_bool(target_host_mem, false,
+            "Allocate target buffers in host DRAM (cpu:0) instead of NPU "
+            "memory");
 DEFINE_string(report_unit, "GB", "Report unit: GB|GiB|Gb|MB|MiB|Mb|KB|KiB|Kb");
 DEFINE_uint32(report_precision, 2, "Report precision");
 
@@ -116,6 +120,16 @@ int allocateDevMem(void *&devAddr, size_t size) {
         return ret;
     }
 
+    return 0;
+}
+
+int allocateHostMem(void *&hostAddr, size_t size) {
+    aclError ret = aclrtMallocHost(&hostAddr, size);
+    if (ret != ACL_ERROR_NONE || hostAddr == nullptr) {
+        LOG(ERROR) << "Failed to allocate host memory, ret:" << ret;
+        return ret == ACL_ERROR_NONE ? -1 : ret;
+    }
+    std::memset(hostAddr, 0, size);
     return 0;
 }
 
@@ -296,34 +310,47 @@ int target() {
     engine->init(FLAGS_metadata_server, FLAGS_local_server_name_new.c_str(),
                  hostname_port.first.c_str(), hostname_port.second);
 
+    const std::string target_location =
+        FLAGS_target_host_mem ? "cpu:0"
+                              : "npu:" + std::to_string(g_deviceLogicId);
+    auto allocateTargetMem = [](void *&addr, size_t size) {
+        return FLAGS_target_host_mem ? allocateHostMem(addr, size)
+                                     : allocateDevMem(addr, size);
+    };
+
     // Warm-up transmission
     void *tmp_devAddr = NULL;
-    ret = allocateDevMem(tmp_devAddr, FLAGS_block_size);
+    ret = allocateTargetMem(tmp_devAddr, FLAGS_block_size);
     if (ret) {
-        LOG(ERROR) << "Failed to allocateDevMem, ret: " << ret;
+        LOG(ERROR) << "Failed to allocate target memory, ret: " << ret;
         return ret;
     }
 
     LOG(INFO) << "tmp_devAddr_target: " << tmp_devAddr
-              << ", len: " << FLAGS_block_size;
+              << ", len: " << FLAGS_block_size
+              << ", location: " << target_location;
     ret = engine->registerLocalMemory(tmp_devAddr, FLAGS_block_size,
-                                      "npu:" + std::to_string(g_deviceLogicId));
+                                      target_location);
+    if (ret) {
+        LOG(ERROR) << "Failed to registerLocalMemory, ret: " << ret;
+        return ret;
+    }
 
     void *devAddr = NULL;
     std::vector<void *> g_addr;
     for (uint32_t i = 0; i < FLAGS_block_iteration; i++) {
         uint64_t block_size = FLAGS_block_size * (1 << i);
-        ret = allocateDevMem(devAddr, FLAGS_batch_size * block_size * 2);
+        ret = allocateTargetMem(devAddr, FLAGS_batch_size * block_size * 2);
         if (ret) {
-            LOG(ERROR) << "Failed to allocateDevMem, ret: " << ret;
+            LOG(ERROR) << "Failed to allocate target memory, ret: " << ret;
             return ret;
         }
 
         LOG(INFO) << "devAddr_target: " << devAddr
-                  << ", len: " << FLAGS_batch_size * block_size * 2;
+                  << ", len: " << FLAGS_batch_size * block_size * 2
+                  << ", location: " << target_location;
         ret = engine->registerLocalMemory(
-            devAddr, FLAGS_batch_size * block_size * 2,
-            "npu:" + std::to_string(g_deviceLogicId));
+            devAddr, FLAGS_batch_size * block_size * 2, target_location);
         if (ret) {
             LOG(ERROR) << "Failed to registerLocalMemory, ret: " << ret;
             return ret;
@@ -335,9 +362,16 @@ int target() {
     while (target_running) sleep(1);
 
     // release resource
-    aclrtFree(tmp_devAddr);
-    for (uint32_t i = 0; i < FLAGS_block_iteration; i++) {
-        aclrtFree(g_addr[i]);
+    if (FLAGS_target_host_mem) {
+        (void)aclrtFreeHost(tmp_devAddr);
+        for (uint32_t i = 0; i < FLAGS_block_iteration; i++) {
+            (void)aclrtFreeHost(g_addr[i]);
+        }
+    } else {
+        aclrtFree(tmp_devAddr);
+        for (uint32_t i = 0; i < FLAGS_block_iteration; i++) {
+            aclrtFree(g_addr[i]);
+        }
     }
 
     return 0;

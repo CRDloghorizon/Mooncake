@@ -49,6 +49,7 @@ std::shared_ptr<Config> makeNpuUrmaOnlyConfig() {
     config->set("transports/shm/enable", false);
     config->set("transports/io_uring/enable", false);
     config->set("transports/ub/enable", false);
+    config->set("transports/ascend_direct/enable", false);
     config->set("transports/npu_urma/enable", true);
     config->set("transports/npu_urma/worker_count", 2);
     config->set("transports/npu_urma/channel_per_endpoint", 2);
@@ -58,15 +59,37 @@ std::shared_ptr<Config> makeNpuUrmaOnlyConfig() {
     return config;
 }
 
-int waitBatch(TransferEngine& engine, BatchID batch, int timeout_ms = 20000) {
-    TransferStatus status;
-    for (int i = 0; i < timeout_ms; ++i) {
-        auto result = engine.getTransferStatus(batch, status);
-        if (!result.ok() || status.s == TransferStatusEnum::FAILED) return -1;
-        if (status.s == TransferStatusEnum::COMPLETED) return 1;
+// Polls `predicate` every millisecond until it holds or the timeout expires.
+template <typename Predicate>
+bool WaitUntil(Predicate predicate, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return 0;
+    return predicate();
+}
+
+// Polls one task until it leaves PENDING; the caller asserts the exact
+// terminal status and transferred byte count afterwards.
+bool WaitUntilTerminal(TransferEngine& engine, BatchID batch, int task_id,
+                       TransferStatus& status, int timeout_ms = 20000) {
+    return WaitUntil(
+        [&] {
+            if (!engine.getTransferStatus(batch, task_id, status).ok()) {
+                return false;
+            }
+            return status.s != TransferStatusEnum::PENDING;
+        },
+        timeout_ms);
+}
+
+Status registerHostMemory(TransferEngine& engine, void* address, size_t size) {
+    MemoryOptions options;
+    options.location = "cpu:0";
+    options.type = NPU_URMA;
+    return engine.registerLocalMemory(address, size, options);
 }
 
 uint8_t pattern(size_t i, size_t seed) {
@@ -96,13 +119,22 @@ class NpuUrmaLoopbackEngineTest : public ::testing::Test {
         server_buffer_.assign(kBufferLength, 0);
         client_buffer_.assign(kBufferLength, 0);
         ASSERT_TRUE(
-            server_->registerLocalMemory(server_buffer_.data(), kBufferLength)
+            registerHostMemory(*server_, server_buffer_.data(), kBufferLength)
                 .ok());
         ASSERT_TRUE(
-            client_->registerLocalMemory(client_buffer_.data(), kBufferLength)
+            registerHostMemory(*client_, client_buffer_.data(), kBufferLength)
                 .ok());
         auto status = client_->openSegment(segment_, server_->getSegmentName());
         ASSERT_TRUE(status.ok()) << status.ToString();
+
+        SegmentInfo info;
+        ASSERT_TRUE(client_->getSegmentInfo(segment_, info).ok());
+        ASSERT_EQ(info.type, SegmentInfo::Memory);
+        ASSERT_EQ(info.buffers.size(), 1u);
+        EXPECT_EQ(info.buffers[0].location.rfind("cpu", 0), 0u);
+        ASSERT_EQ(info.buffers[0].length, kBufferLength);
+        remote_base_ = info.buffers[0].base;
+        ASSERT_NE(remote_base_, 0u);
     }
 
     void TearDown() override {
@@ -125,8 +157,7 @@ class NpuUrmaLoopbackEngineTest : public ::testing::Test {
         request.opcode = op;
         request.source = client_buffer_.data() + offset;
         request.target_id = segment_;
-        request.target_offset =
-            reinterpret_cast<uint64_t>(server_buffer_.data()) + offset;
+        request.target_offset = remote_base_ + offset;
         request.length = length;
         request.transport_hint = hint;
         return request;
@@ -134,15 +165,34 @@ class NpuUrmaLoopbackEngineTest : public ::testing::Test {
 
     int run(const std::vector<Request>& requests) {
         BatchID batch = client_->allocateBatch(requests.size());
+        if (batch == 0) {
+            ADD_FAILURE() << "allocateBatch failed";
+            return -2;
+        }
         auto status = client_->submitTransfer(batch, requests);
         if (!status.ok()) {
             ADD_FAILURE() << status.ToString();
             (void)client_->freeBatch(batch);
             return -2;
         }
-        int done = waitBatch(*client_, batch);
+        int result = 1;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            TransferStatus task_status{};
+            if (!WaitUntilTerminal(*client_, batch, static_cast<int>(i),
+                                   task_status)) {
+                ADD_FAILURE()
+                    << "task " << i << " did not reach a terminal state";
+                result = 0;
+                break;
+            }
+            if (task_status.s != TransferStatusEnum::COMPLETED ||
+                task_status.transferred_bytes != requests[i].length) {
+                result = -1;
+                break;
+            }
+        }
         (void)client_->freeBatch(batch);
-        return done;
+        return result;
     }
 
     std::unique_ptr<TransferEngine> server_;
@@ -150,6 +200,7 @@ class NpuUrmaLoopbackEngineTest : public ::testing::Test {
     std::vector<uint8_t> server_buffer_;
     std::vector<uint8_t> client_buffer_;
     SegmentID segment_ = 0;
+    uint64_t remote_base_ = 0;
 };
 
 TEST_F(NpuUrmaLoopbackEngineTest, WriteThenReadThroughNpuUrma) {
@@ -206,10 +257,13 @@ TEST_F(NpuUrmaLoopbackEngineTest, OutOfRangeTargetFails) {
     // The target range ends past the server's registered buffer. The engine
     // may reject it at submit time or fail the task; it must not complete.
     Request request = makeRequest(Request::WRITE, 0, 8192, NPU_URMA);
-    request.target_offset += kBufferLength - 4096;
+    request.target_offset = remote_base_ + kBufferLength - 4096;
     BatchID batch = client_->allocateBatch(1);
     if (client_->submitTransfer(batch, {request}).ok()) {
-        EXPECT_NE(waitBatch(*client_, batch, 5000), 1);
+        TransferStatus status{};
+        ASSERT_TRUE(WaitUntilTerminal(*client_, batch, 0, status, 5000));
+        EXPECT_NE(status.s, TransferStatusEnum::COMPLETED);
+        EXPECT_EQ(status.transferred_bytes, 0u);
     }
     (void)client_->freeBatch(batch);
     EXPECT_EQ(npu_urma::mock::loopbackStats().bytes, 0u);

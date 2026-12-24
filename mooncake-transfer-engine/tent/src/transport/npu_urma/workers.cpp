@@ -271,9 +271,13 @@ void NpuUrmaWorkers::workerLoop(size_t worker_index) {
             }
         }
         if (!drain_status.ok()) {
-            LOG_EVERY_N(WARNING, 1000)
-                << "NPU URMA drain failed on worker " << worker_index << ": "
-                << drain_status.ToString();
+            // #region debug-point D
+            LOG_EVERY_N(ERROR, 1000)
+                << "[DEBUG] sessionId=npu-urma-write-failure "
+                << "runId=pre-fix hypothesisId=D "
+                << "location=workers.cpp:drain msg=drain_failed data.worker="
+                << worker_index << " data.status=" << drain_status.ToString();
+            // #endregion
         }
 
         for (uint32_t i = 0; i < params_.drain_batch; ++i) {
@@ -407,12 +411,17 @@ Status NpuUrmaWorkers::chooseAndResolveEndpoint(
             std::shared_ptr<NpuUrmaEndpoint> candidate;
             auto status = endpoint_resolver_(request, candidate);
             if (!status.ok() || !candidate || !candidate->ready()) {
-                LOG_EVERY_N(WARNING, 100)
-                    << "NPU URMA endpoint resolve failed: local_nic="
+                // #region debug-point A
+                LOG_EVERY_N(ERROR, 100)
+                    << "[DEBUG] sessionId=npu-urma-write-failure "
+                    << "runId=pre-fix hypothesisId=A "
+                    << "location=workers.cpp:endpoint_resolve "
+                    << "msg=endpoint_resolve_failed data.local_nic="
                     << local->device().topology_name
-                    << " remote_segment=" << pending.target_id
-                    << " remote_topology=" << remote.topology_id
-                    << " status=" << status.ToString();
+                    << " data.remote_segment=" << pending.target_id
+                    << " data.remote_topology=" << remote.topology_id
+                    << " data.status=" << status.ToString();
+                // #endregion
                 if (candidate && candidate->failed() && endpoint_retirer_) {
                     endpoint_retirer_(candidate);
                 }
@@ -441,6 +450,13 @@ void NpuUrmaWorkers::processPending(WorkerState& state, size_t worker_index,
     Route route;
     auto status = buildRoute(pending, route);
     if (!status.ok()) {
+        // #region debug-point A
+        LOG(ERROR) << "[DEBUG] sessionId=npu-urma-write-failure "
+                   << "runId=pre-fix hypothesisId=A "
+                   << "location=workers.cpp:build_route msg=route_build_failed "
+                   << "data.target_id=" << pending.target_id
+                   << " data.status=" << status.ToString();
+        // #endregion
         failUnposted(pending, status.IsAddressNotRegistered() ? INVALID
                                                                : FAILED,
                      false);
@@ -453,6 +469,13 @@ void NpuUrmaWorkers::processPending(WorkerState& state, size_t worker_index,
     status = chooseAndResolveEndpoint(pending, route, worker_index, endpoint,
                                       path, channel);
     if (!status.ok()) {
+        // #region debug-point C
+        LOG(ERROR) << "[DEBUG] sessionId=npu-urma-write-failure "
+                   << "runId=pre-fix hypothesisId=C "
+                   << "location=workers.cpp:choose_endpoint "
+                   << "msg=endpoint_selection_failed data.target_id="
+                   << pending.target_id << " data.status=" << status.ToString();
+        // #endregion
         failUnposted(pending, FAILED, status.IsTooManyRequests());
         return;
     }
@@ -464,6 +487,15 @@ void NpuUrmaWorkers::processPending(WorkerState& state, size_t worker_index,
     status = buffers_->findLocal(local_address, spec.length,
                                  path.local_topology_id, local_mem);
     if (!status.ok()) {
+        // #region debug-point A
+        LOG(ERROR) << "[DEBUG] sessionId=npu-urma-write-failure "
+                   << "runId=pre-fix hypothesisId=A "
+                   << "location=workers.cpp:find_local "
+                   << "msg=local_memory_lookup_failed data.local_address="
+                   << local_address << " data.length=" << spec.length
+                   << " data.local_topology=" << path.local_topology_id
+                   << " data.status=" << status.ToString();
+        // #endregion
         failUnposted(pending, status.IsAddressNotRegistered() ? INVALID
                                                                : FAILED,
                      false);
@@ -506,12 +538,32 @@ void NpuUrmaWorkers::processPending(WorkerState& state, size_t worker_index,
     xfer.token = nextCompletionToken();
 
     size_t posted = 0;
+    // #region debug-point B
+    LOG(INFO) << "[DEBUG] sessionId=npu-urma-write-failure "
+              << "runId=pre-fix hypothesisId=B "
+              << "location=workers.cpp:post_entry msg=post_enter data.token="
+              << xfer.token << " data.length=" << xfer.length
+              << " data.local_address=" << xfer.local_addr
+              << " data.remote_address=" << xfer.remote_addr;
+    // #endregion
     status = adapter_->post(channel, {xfer}, posted);
+    // #region debug-point B
+    LOG(INFO) << "[DEBUG] sessionId=npu-urma-write-failure "
+              << "runId=pre-fix hypothesisId=B "
+              << "location=workers.cpp:post_result msg=post_return data.token="
+              << xfer.token << " data.posted=" << posted
+              << " data.status=" << status.ToString();
+    // #endregion
     if (!status.ok() || posted != 1) {
-        LOG_EVERY_N(WARNING, 100)
-            << "NPU URMA post failed: token=" << xfer.token
-            << " length=" << xfer.length << " posted=" << posted
-            << " status=" << status.ToString();
+        // #region debug-point B
+        LOG_EVERY_N(ERROR, 100)
+            << "[DEBUG] sessionId=npu-urma-write-failure "
+            << "runId=pre-fix hypothesisId=B "
+            << "location=workers.cpp:post_failed msg=post_failed data.token="
+            << xfer.token << " data.length=" << xfer.length
+            << " data.posted=" << posted
+            << " data.status=" << status.ToString();
+        // #endregion
         endpoint->releaseOutstanding(spec.length);
         if (reservation.has_value()) quota_->release(*reservation);
         if (rails_ != nullptr) rails_->recordError(path);
