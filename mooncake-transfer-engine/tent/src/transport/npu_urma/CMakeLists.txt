@@ -78,9 +78,11 @@ if(USE_NPU_URMA)
               "${_TENT_NPU_URMA_AICPU_PACKAGE_ROOT}/aicpu_kernels_device"
       COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:tent_npu_urma_aicpu_kernel>
               "${_TENT_NPU_URMA_AICPU_PACKAGE_ROOT}/aicpu_kernels_device/"
-      COMMAND ${CMAKE_COMMAND} -E tar czvf "${_TENT_NPU_URMA_AICPU_PACKAGE}"
+      COMMAND ${CMAKE_COMMAND} -E chdir
+              "${_TENT_NPU_URMA_AICPU_PACKAGE_ROOT}"
+              ${CMAKE_COMMAND} -E tar czvf "${_TENT_NPU_URMA_AICPU_PACKAGE}"
               --format=gnutar aicpu_kernels_device
-      WORKING_DIRECTORY "${_TENT_NPU_URMA_AICPU_PACKAGE_ROOT}"
+      WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
       DEPENDS tent_npu_urma_aicpu_kernel
       COMMENT "Package the NPU URMA AICPU kernel for device loading")
     add_custom_target(tent_npu_urma_aicpu_package
