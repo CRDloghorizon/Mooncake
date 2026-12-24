@@ -96,13 +96,20 @@ Status NpuUrmaEndpointStore::getOrCreate(
 
     auto it = endpoints_.find(key);
     if (it != endpoints_.end()) {
-        if (it->second.endpoint && it->second.endpoint->reusable()) {
-            endpoint = it->second.endpoint;
-            return Status::OK();
+        if (it->second.endpoint) {
+            const auto state = it->second.endpoint->state();
+            if (state != NpuUrmaEndpoint::State::kFailed &&
+                state != NpuUrmaEndpoint::State::kDestroying &&
+                state != NpuUrmaEndpoint::State::kDestroyed) {
+                // Another worker may still be connecting this incarnation.
+                // Sharing it lets connect() serialize the callers instead of
+                // retiring the live channel set from underneath its creator.
+                endpoint = it->second.endpoint;
+                return Status::OK();
+            }
+            // Only a failed or retiring incarnation is replaced.
+            (void)it->second.endpoint->retire();
         }
-        // The cached incarnation failed or is retiring: drop it from the map
-        // and let the caller build a new one after the cooldown.
-        if (it->second.endpoint) (void)it->second.endpoint->retire();
         endpoints_.erase(it);
     }
 

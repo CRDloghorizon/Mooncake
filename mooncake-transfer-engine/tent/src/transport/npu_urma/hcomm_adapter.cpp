@@ -191,7 +191,8 @@ class RealContext final : public Context {
 
 // A channel owns the thread handle its operations are issued on: the AICPU
 // thread scheduler has no implicit "current thread" the way the host CPU
-// engine does, so every channel gets one from HcommThreadAlloc.
+// engine does, so every AICPU_TS channel gets one from HcommThreadAlloc while
+// host CPU channels keep thread 0.
 class RealChannel final : public Channel {
    public:
     RealChannel(ChannelHandle handle, ThreadHandle thread,
@@ -502,25 +503,29 @@ class RealHcommAdapter final : public HcommAdapter {
         // HcommThreadAlloc requires the target ACL device context on the
         // calling host thread. Keep the first channel's launcher alive across
         // allocation; the remaining channel streams initialize lazily.
+        // Only the AICPU thread scheduler needs an allocated thread; the host
+        // CPU engine issues NBI operations directly on thread 0.
         std::unique_ptr<AicpuLauncher> first_launcher;
+        std::vector<ThreadHandle> threads(handles.size(), 0);
         if (engine == COMM_ENGINE_AICPU_TS) {
             first_launcher = std::make_unique<AicpuLauncher>();
             auto status = first_launcher->initialize(real->userDevId());
             if (!status.ok()) return rollback(status);
             status = first_launcher->makeCurrent();
             if (!status.ok()) return rollback(status);
-        }
 
-        // One thread per channel: a worker owns one channel of every endpoint
-        // it posts on, so a channel is never used from two threads at once.
-        // No notify is requested per thread, matching the vendor data plane.
-        std::vector<ThreadHandle> threads(handles.size(), 0);
-        std::vector<uint32_t> notify_num(handles.size(), kNotifyNumPerThread);
-        const int32_t thread_rc =
-            HcommThreadAlloc(engine, static_cast<uint32_t>(handles.size()),
-                             notify_num.data(), threads.data());
-        if (thread_rc != kHcommOk) {
-            return rollback(mapError("HcommThreadAlloc", thread_rc));
+            // One thread per channel: a worker owns one channel of every
+            // endpoint it posts on, so a channel is never used from two
+            // threads at once. No notify is requested per thread, matching
+            // the vendor data plane.
+            std::vector<uint32_t> notify_num(handles.size(),
+                                             kNotifyNumPerThread);
+            const int32_t thread_rc = HcommThreadAlloc(
+                engine, static_cast<uint32_t>(handles.size()),
+                notify_num.data(), threads.data());
+            if (thread_rc != kHcommOk) {
+                return rollback(mapError("HcommThreadAlloc", thread_rc));
+            }
         }
 
         channels.reserve(channels.size() + handles.size());

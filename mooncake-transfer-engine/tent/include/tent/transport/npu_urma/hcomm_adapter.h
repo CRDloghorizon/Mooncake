@@ -40,8 +40,8 @@
 // The engine follows the endpoint placement, the way the vendor stack picks
 // it: a device endpoint runs on COMM_ENGINE_AICPU_TS and a host endpoint on
 // COMM_ENGINE_CPU. A thread-scheduler engine has no implicit current thread,
-// so every channel owns one thread handle from HcommThreadAlloc and every
-// operation is issued on it.
+// so every AICPU_TS channel owns one thread handle from HcommThreadAlloc and
+// every operation is issued on it; host CPU channels use thread 0.
 //
 // No hcomm header is included here; hcomm_adapter.cpp and the AICPU kernel
 // are the only components that call hcomm.

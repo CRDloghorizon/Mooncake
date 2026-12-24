@@ -91,8 +91,10 @@ class NpuUrmaEndpoint final
                              NpuUrmaBootstrapDesc& output) const;
 
     // Creates the channels and drives the hcomm handshake until the whole
-    // batch is ready. An error permanently fails this incarnation; a failed
-    // endpoint can only retire, never reconnect.
+    // batch is ready. Calls are serialized; once ready, another call for the
+    // same peer incarnation returns OK without rebuilding the channels. An
+    // error permanently fails this incarnation; a failed endpoint can only
+    // retire, never reconnect.
     Status connect(const NpuUrmaBootstrapDesc& peer, uint32_t timeout_ms);
 
     // Admission to the posting path is synchronized with retirement: once

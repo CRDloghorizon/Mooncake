@@ -199,22 +199,18 @@ struct NpuUrmaTransport::Impl {
             local_segment_name, request.local_context->device().topology_name,
             peer_name, buffer_generation.load(std::memory_order_acquire),
             local_desc);
-        if (!status.ok()) {
-            retireEndpoint(candidate);
-            return status;
-        }
+        if (!status.ok()) return status;
 
         NpuUrmaBootstrapDesc peer_desc;
         status = ControlClient::bootstrapNpuUrma(
             request.remote_segment->rpc_server_addr, local_desc, peer_desc);
-        if (!status.ok()) {
-            retireEndpoint(candidate);
-            return status;
-        }
+        // This incarnation can be shared with other workers. A caller-local
+        // RPC failure must not retire a connection another caller is building.
+        if (!status.ok()) return status;
 
         status = candidate->connect(peer_desc, params.handshake_timeout_ms);
         if (!status.ok()) {
-            retireEndpoint(candidate);
+            if (candidate->failed()) retireEndpoint(candidate);
             return status;
         }
 
@@ -250,33 +246,54 @@ struct NpuUrmaTransport::Impl {
         const std::string key =
             passiveKey(local->topologyId(), request.local_nic_path);
         std::shared_ptr<npu_urma::NpuUrmaEndpoint> endpoint;
+        std::shared_ptr<npu_urma::NpuUrmaEndpoint> retired;
         {
             std::lock_guard<std::mutex> lock(passive_mutex);
             auto it = passive_endpoints.find(key);
-            if (it != passive_endpoints.end() && it->second &&
-                it->second->ready()) {
-                endpoint = it->second;
+            if (it != passive_endpoints.end() && it->second) {
+                const auto state = it->second->state();
+                if (state != npu_urma::NpuUrmaEndpoint::State::kFailed &&
+                    state != npu_urma::NpuUrmaEndpoint::State::kDestroying &&
+                    state != npu_urma::NpuUrmaEndpoint::State::kDestroyed) {
+                    endpoint = it->second;
+                } else {
+                    retired = std::move(it->second);
+                    passive_endpoints.erase(it);
+                }
+            }
+            if (!endpoint) {
+                npu_urma::NpuUrmaEndpointKey endpoint_key;
+                endpoint_key.local_topology_id = local->topologyId();
+                endpoint_key.remote_segment_id = LOCAL_SEGMENT_ID;
+                endpoint_key.remote_topology_id = -1;
+                endpoint_key.peer_nic_path = request.local_nic_path;
+                endpoint = std::make_shared<npu_urma::NpuUrmaEndpoint>(
+                    endpoint_key, local, adapter, params.channel_per_endpoint,
+                    params.channel_name_prefix, params.sq_depth,
+                    params.scq_depth, params.qos);
+                // Publish before connect so duplicate bootstrap requests share
+                // this incarnation instead of creating duplicate channel names.
+                passive_endpoints[key] = endpoint;
             }
         }
+        if (retired) (void)retired->retire();
 
-        if (!endpoint) {
-            npu_urma::NpuUrmaEndpointKey endpoint_key;
-            endpoint_key.local_topology_id = local->topologyId();
-            endpoint_key.remote_segment_id = LOCAL_SEGMENT_ID;
-            endpoint_key.remote_topology_id = -1;
-            endpoint_key.peer_nic_path = request.local_nic_path;
-            endpoint = std::make_shared<npu_urma::NpuUrmaEndpoint>(
-                endpoint_key, local, adapter, params.channel_per_endpoint,
-                params.channel_name_prefix, params.sq_depth, params.scq_depth,
-                params.qos);
+        if (!endpoint->ready()) {
             auto status =
                 endpoint->connect(request, params.handshake_timeout_ms);
             if (!status.ok()) {
+                {
+                    std::lock_guard<std::mutex> lock(passive_mutex);
+                    auto it = passive_endpoints.find(key);
+                    if (it != passive_endpoints.end() &&
+                        it->second == endpoint) {
+                        passive_endpoints.erase(it);
+                    }
+                }
+                (void)endpoint->retire();
                 response.reply_msg = status.ToString();
                 return -1;
             }
-            std::lock_guard<std::mutex> lock(passive_mutex);
-            passive_endpoints[key] = endpoint;
         }
 
         auto status = endpoint->makeBootstrapDesc(

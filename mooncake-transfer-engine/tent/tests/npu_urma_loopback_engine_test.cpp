@@ -31,6 +31,7 @@
 #include "tent/common/types.h"
 #include "tent/transport/npu_urma/driver_probe.h"
 #include "tent/transport/npu_urma/edge_match.h"
+#include "tent/transport/npu_urma/endpoint_store.h"
 #include "tent/transfer_engine.h"
 
 namespace mooncake {
@@ -212,6 +213,87 @@ TEST_F(NpuUrmaLoopbackEngineTest, OutOfRangeTargetFails) {
     }
     (void)client_->freeBatch(batch);
     EXPECT_EQ(npu_urma::mock::loopbackStats().bytes, 0u);
+}
+
+TEST(NpuUrmaEndpointStoreTest, InProgressEndpointIsShared) {
+    auto adapter = npu_urma::createLoopbackHcommAdapter();
+    npu_urma::NpuUrmaEndpointStore store(adapter, 4, 2, "test", 0, 0,
+                                         npu_urma::kQosUnset);
+    npu_urma::NpuUrmaEndpointKey key;
+    key.local_topology_id = 0;
+    key.remote_segment_id = 42;
+    key.remote_topology_id = 1;
+    key.peer_nic_path = "host:peer";
+
+    std::shared_ptr<npu_urma::NpuUrmaEndpoint> first;
+    std::shared_ptr<npu_urma::NpuUrmaEndpoint> second;
+    ASSERT_TRUE(store.getOrCreate(key, nullptr, first).ok());
+    ASSERT_NE(first, nullptr);
+    ASSERT_TRUE(store.getOrCreate(key, nullptr, second).ok());
+    ASSERT_NE(second, nullptr);
+
+    EXPECT_EQ(first, second);
+    EXPECT_EQ(first->state(), npu_urma::NpuUrmaEndpoint::State::kUninitialized);
+    EXPECT_EQ(store.size(), 1u);
+}
+
+TEST(NpuUrmaEndpointTest, ReadyConnectIsIdempotentForSamePeer) {
+    auto adapter = npu_urma::createLoopbackHcommAdapter();
+
+    npu_urma::DiscoveredEndpoint local_device;
+    local_device.user_dev_id = 0;
+    local_device.phy_dev_id = 0;
+    local_device.topology_name = "npu:local";
+    local_device.eid_hex = routeEid(0x00);
+    ASSERT_TRUE(npu_urma::HexToEid(local_device.eid_hex, local_device.eid));
+    local_device.dst_eid = routeEid(0x40);
+    auto local_context =
+        std::make_shared<npu_urma::NpuUrmaContext>(0, local_device, adapter);
+    ASSERT_TRUE(local_context->initialize().ok());
+
+    npu_urma::DiscoveredEndpoint remote_device;
+    remote_device.user_dev_id = 0;
+    remote_device.host_placement = true;
+    remote_device.topology_name = "host:peer";
+    remote_device.eid_hex = local_device.dst_eid;
+    ASSERT_TRUE(npu_urma::HexToEid(remote_device.eid_hex, remote_device.eid));
+    remote_device.dst_eid = local_device.eid_hex;
+    auto remote_context =
+        std::make_shared<npu_urma::NpuUrmaContext>(1, remote_device, adapter);
+    ASSERT_TRUE(remote_context->initialize().ok());
+
+    npu_urma::NpuUrmaEndpointKey local_key;
+    local_key.local_topology_id = 0;
+    local_key.remote_segment_id = 42;
+    local_key.remote_topology_id = 1;
+    local_key.peer_nic_path = remote_device.topology_name;
+    auto local_endpoint = std::make_shared<npu_urma::NpuUrmaEndpoint>(
+        local_key, local_context, adapter, 2, "test", 0, 0,
+        npu_urma::kQosUnset);
+
+    npu_urma::NpuUrmaEndpointKey remote_key;
+    remote_key.local_topology_id = 1;
+    remote_key.remote_segment_id = 43;
+    remote_key.remote_topology_id = 0;
+    remote_key.peer_nic_path = local_device.topology_name;
+    auto remote_endpoint = std::make_shared<npu_urma::NpuUrmaEndpoint>(
+        remote_key, remote_context, adapter, 2, "test", 0, 0,
+        npu_urma::kQosUnset);
+
+    NpuUrmaBootstrapDesc peer;
+    ASSERT_TRUE(remote_endpoint
+                    ->makeBootstrapDesc("remote", remote_device.topology_name,
+                                        local_device.topology_name, 1, peer)
+                    .ok());
+    ASSERT_TRUE(local_endpoint->connect(peer, 1000).ok());
+    EXPECT_TRUE(local_endpoint->connect(peer, 1000).ok())
+        << "a caller sharing the completed incarnation must not reconnect it";
+    EXPECT_EQ(local_endpoint->peerGeneration(), remote_endpoint->generation());
+
+    NpuUrmaBootstrapDesc different_peer = peer;
+    ++different_peer.endpoint_generation;
+    EXPECT_FALSE(local_endpoint->connect(different_peer, 1000).ok());
+    EXPECT_TRUE(local_endpoint->ready());
 }
 
 TEST(NpuUrmaDriverProbeTest, UrmaAdminLookupIncludesSystemPathsAndPath) {

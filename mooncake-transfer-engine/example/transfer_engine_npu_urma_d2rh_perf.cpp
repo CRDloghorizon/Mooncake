@@ -521,6 +521,12 @@ class D2rhExample {
             }
         }
 
+        if (!outcome.ok()) {
+            // A native operation may have been accepted before an error was
+            // reported. Do not unregister its buffers or tear down channels;
+            // main() preserves the ownership graph until process exit.
+            preserve_resources_ = true;
+        }
         const Status freed = engine_->freeBatch(batch);
         if (!freed.ok()) {
             preserve_resources_ = true;

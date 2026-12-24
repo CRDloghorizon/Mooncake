@@ -179,6 +179,16 @@ Status NpuUrmaEndpoint::failLocked(Status status) {
 Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
                                 uint32_t timeout_ms) {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (state() == State::kReady) {
+        // Workers that shared an in-progress incarnation arrive here one at a
+        // time. The first caller has already completed the connection.
+        if (peer_.endpoint_generation == peer.endpoint_generation) {
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+            "endpoint is already connected to a different peer "
+            "incarnation" LOC_MARK);
+    }
     if (state() != State::kUninitialized && state() != State::kHandshaking) {
         return Status::InvalidArgument(
             "endpoint is not connectable in its current state" LOC_MARK);

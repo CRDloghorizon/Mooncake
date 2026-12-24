@@ -407,7 +407,13 @@ Status NpuUrmaWorkers::chooseAndResolveEndpoint(
             std::shared_ptr<NpuUrmaEndpoint> candidate;
             auto status = endpoint_resolver_(request, candidate);
             if (!status.ok() || !candidate || !candidate->ready()) {
-                if (candidate && endpoint_retirer_) {
+                LOG_EVERY_N(WARNING, 100)
+                    << "NPU URMA endpoint resolve failed: local_nic="
+                    << local->device().topology_name
+                    << " remote_segment=" << pending.target_id
+                    << " remote_topology=" << remote.topology_id
+                    << " status=" << status.ToString();
+                if (candidate && candidate->failed() && endpoint_retirer_) {
                     endpoint_retirer_(candidate);
                 }
                 continue;
@@ -502,6 +508,10 @@ void NpuUrmaWorkers::processPending(WorkerState& state, size_t worker_index,
     size_t posted = 0;
     status = adapter_->post(channel, {xfer}, posted);
     if (!status.ok() || posted != 1) {
+        LOG_EVERY_N(WARNING, 100)
+            << "NPU URMA post failed: token=" << xfer.token
+            << " length=" << xfer.length << " posted=" << posted
+            << " status=" << status.ToString();
         endpoint->releaseOutstanding(spec.length);
         if (reservation.has_value()) quota_->release(*reservation);
         if (rails_ != nullptr) rails_->recordError(path);

@@ -48,9 +48,10 @@ class NpuUrmaEndpointStore {
 
     Status get(const NpuUrmaEndpointKey& key,
                std::shared_ptr<NpuUrmaEndpoint>& endpoint);
-    // Returns a ready endpoint, or a freshly created incarnation that the
-    // caller must still connect(). The key is quarantined while the cooldown
-    // of a previous failure is running.
+    // Returns the existing ready or connecting incarnation, or creates one
+    // that the caller must still connect(). Concurrent connect() calls on a
+    // shared incarnation are serialized by the endpoint. The key is
+    // quarantined while the cooldown of a previous failure is running.
     Status getOrCreate(const NpuUrmaEndpointKey& key,
                        const NpuUrmaContextPtr& context,
                        std::shared_ptr<NpuUrmaEndpoint>& endpoint);
