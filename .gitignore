@@ -1,5 +1,6 @@
 .cache
 .vscode
+.trae/
 build
 build_ofed4
 build-xpu-ci/
