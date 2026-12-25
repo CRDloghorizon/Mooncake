@@ -616,13 +616,13 @@ uint16_t getRpcServerPort() const;
 
 Returns the RPC server port for this engine instance.
 
-## NPU URMA D2RH Manual Example
+## NPU URMA D2D/D2H Manual Example
 
-`transfer_engine_npu_urma_d2rh_perf` is a two-process, TENT-native example for
-an Ascend supernode. The initiator owns NPU device memory and the target owns
-remote Host DRAM. Its default `WRITE` workload measures Device-to-Remote-Host
-(D2RH) throughput through `tent::TransferEngine`; `READ` uses the same local and
-remote memory types in the reverse data direction.
+`transfer_engine_npu_urma_d2rh_perf` is a two-process, TENT-native bandwidth
+example for an Ascend supernode. It uses the same roles and block-size sweep as
+`transfer_engine_ascend_direct_perf`: the target publishes one buffer, the
+initiator performs a WRITE/READ payload check, and then measures one batch per
+block size. `--block_iteration` doubles the request size after each iteration.
 
 Build it on an Ascend Linux host with CANN, hcomm, and the Ascend Direct build
 dependencies:
@@ -640,57 +640,47 @@ cmake --install build-npu-urma
 `USE_ASCEND_DIRECT=ON` supplies the Ascend Platform used to identify ACL device
 pointers. The example disables the Ascend Direct transport at runtime, so data
 uses only NPU URMA. The install step deploys the TENT AICPU package required by
-device endpoints. Use the same CANN and driver environment as the hardware
-first-check.
+device endpoints. Both processes require `aclInit` and a valid ACL user device
+ID, including a Host target. hcomm does not support a same-card loopback
+channel, so D2D requires different devices.
 
-The example discovers driver topology and requires exactly one reciprocal
-Host/Device route for `--device_logicid`. The initiator publishes only the
-Device host-route and the target publishes only its Host endpoint. Following
-the hardware first-check, the target must receive the **initiator's** ACL user
-device ID so that it selects the Host route reciprocal to the initiator Device
-route. Do not substitute the target's own device ID. The example does not accept
-hand-written EIDs or fall back to a D2D route. Both processes require `aclInit`
-and a valid ACL user device ID, including the Host endpoint process.
-
-Start the target first and copy the segment name from `TARGET_READY`:
+For D2D, start a Device target and an initiator on different NPUs:
 
 ```bash
 BIN=build-npu-urma/mooncake-transfer-engine/example/transfer_engine_npu_urma_d2rh_perf
-$BIN --mode=target --local_ip=<target-ip> --device_logicid=<initiator-device> \
-  --batch_size=32 --max_block_size=16777216 --slice_size=65536
+$BIN --metadata_server=P2PHANDSHAKE --local_server_name=127.0.0.1:12345 \
+  --mode=target --device_logicid=1 --operation=write \
+  --block_size=16384 --batch_size=32 --block_iteration=10
+
+$BIN --metadata_server=P2PHANDSHAKE --local_server_name=127.0.0.1:12346 \
+  --mode=initiator --device_logicid=0 --operation=write \
+  --block_size=16384 --batch_size=32 --block_iteration=10 \
+  --segment_id=127.0.0.1:12345
 ```
 
-Run the initiator with the same buffer and slice parameters:
+For D2H, restart the target with `--target_host_mem=true`. The initiator command
+is unchanged:
 
 ```bash
-$BIN --mode=initiator --local_ip=<initiator-ip> \
-  --target_segment=<segment-from-TARGET_READY> \
-  --device_logicid=<initiator-device> --operation=write \
-  --start_block_size=4096 --max_block_size=16777216 --slice_size=65536 \
-  --batch_size=32 --warmup_iterations=4 --duration_ms=1000 --repetitions=5
+$BIN --metadata_server=P2PHANDSHAKE --local_server_name=127.0.0.1:12345 \
+  --mode=target --device_logicid=1 --operation=write --target_host_mem=true \
+  --block_size=16384 --batch_size=32 --block_iteration=10
 ```
 
-Before measuring, the initiator performs a WRITE, reads the same remote Host
-range back into a separate device buffer, and verifies every payload byte.
-Failed, timed-out, or partially completed batches do not produce a bandwidth
-result. `RESULT` rows contain per-repetition throughput in decimal GB/s and
-binary GiB/s. `SUMMARY` rows contain median/min/max aggregate GB/s and median
-GiB/s. Warmup and initial channel establishment are excluded from the reported
-measurements.
+A WRITE moves data from the initiator Device buffer to the target Device or
+Host buffer. A READ moves data in the reverse direction. Only the target needs
+`--target_host_mem`; the initiator publishes both its direct and host-route
+Device edges, and reciprocal EID matching selects the route compatible with the
+target. `REMOTE_BUFFER` reports the published target location. Use different
+`--local_server_name` values for the two processes and pass the target's value
+as `--segment_id`; `TARGET_READY` prints the same segment name.
 
-The two block-size experiments are distinct:
-
-- **Request sweep:** keep `--slice_size=65536` and vary `start_block_size` up to
-  `max_block_size` by powers of two. A large Request can contain many hcomm
-  slices.
-- **hcomm slice sweep:** restart both processes for each size and set
-  `--start_block_size=<size> --max_block_size=<size> --slice_size=<size>`.
-  Suggested sizes are 4096, 16384, 65536, 262144, 1048576, 4194304, and
-  16777216 bytes. The single-point result is labeled `sweep_type=hcomm_slice`.
-
-This is a manual hardware benchmark within the supported UB CTP supernode
-topology, not a CLOS benchmark. Mock loopback results are functional only and
-must not be used as bandwidth evidence.
+Each measured row uses the Ascend Direct example's format: duration, block size,
+total batch bytes, and throughput. `--slice_size` controls the hcomm slice size
+independently of the Request size. Failed, timed-out, or partially completed
+batches do not produce a bandwidth result. This is a manual hardware benchmark
+within the supported UB CTP supernode topology, not a CLOS benchmark. Mock
+loopback results are functional only and must not be used as bandwidth evidence.
 
 ## Type Reference
 
