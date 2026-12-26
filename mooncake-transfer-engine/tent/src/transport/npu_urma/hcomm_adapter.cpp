@@ -424,6 +424,17 @@ class RealHcommAdapter final : public HcommAdapter {
             return Status::InvalidArgument("no channel spec" LOC_MARK);
         }
 
+        // Channel creation may run on an RPC or worker thread rather than the
+        // thread that created the endpoint. hcomm requires a current ACL
+        // device on each calling thread.
+        const int32_t set_device_rc = aclrtSetDevice(real->userDevId());
+        if (set_device_rc != ACL_SUCCESS) {
+            return Status::InternalError(
+                "aclrtSetDevice(" + std::to_string(real->userDevId()) +
+                ") before HcommChannelCreate failed, rc=" +
+                std::to_string(set_device_rc) + LOC_MARK);
+        }
+
         // The engine follows the endpoint placement, the way the vendor
         // stack picks it: a device endpoint runs on the AICPU thread
         // scheduler, a host endpoint on the host CPU.
@@ -465,7 +476,7 @@ class RealHcommAdapter final : public HcommAdapter {
         aclrtContext current_context = nullptr;
         const aclError context_rc = aclrtGetCurrentContext(&current_context);
         LOG(INFO) << "[DEBUG] sessionId=npu-urma-channel-create "
-                  << "runId=pre-fix hypothesisId=B,C,D "
+                  << "runId=post-fix hypothesisId=B,C,D "
                   << "location=hcomm_adapter.cpp:before_create "
                   << "msg=native_channel_acl_state data.expected_device="
                   << real->userDevId() << " data.current_device=" << current_device

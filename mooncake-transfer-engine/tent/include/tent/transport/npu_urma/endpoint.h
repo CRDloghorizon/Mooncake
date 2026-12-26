@@ -90,12 +90,15 @@ class NpuUrmaEndpoint final
                              uint64_t segment_generation,
                              NpuUrmaBootstrapDesc& output) const;
 
-    // Creates the channels and drives the hcomm handshake until the whole
-    // batch is ready. Calls are serialized; once ready, another call for the
-    // same peer incarnation returns OK without rebuilding the channels. An
-    // error permanently fails this incarnation; a failed endpoint can only
-    // retire, never reconnect.
-    Status connect(const NpuUrmaBootstrapDesc& peer, uint32_t timeout_ms);
+    // Creates the channels and normally drives the hcomm handshake until the
+    // whole batch is ready. With wait_for_ready=false, returns in kConnecting
+    // after creation so the peer can create its side before either waits.
+    // Calls are serialized; once ready, another call for the same peer
+    // incarnation returns OK without rebuilding the channels. An error
+    // permanently fails this incarnation; a failed endpoint can only retire,
+    // never reconnect.
+    Status connect(const NpuUrmaBootstrapDesc& peer, uint32_t timeout_ms,
+                   bool wait_for_ready = true);
 
     // Admission to the posting path is synchronized with retirement: once
     // kDestroying is visible no new work can acquire the endpoint.
@@ -146,6 +149,7 @@ class NpuUrmaEndpoint final
    private:
     static uint64_t allocateGeneration() noexcept;
     Status failLocked(Status status);
+    Status startLocked(const NpuUrmaBootstrapDesc& peer);
     [[nodiscard]] std::string channelName(size_t index) const;
 
     const NpuUrmaEndpointKey key_;

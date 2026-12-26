@@ -96,11 +96,9 @@ NpuUrmaEndpoint::NpuUrmaEndpoint(NpuUrmaEndpointKey key,
       scq_depth_(scq_depth),
       qos_(qos),
       generation_(allocateGeneration()),
-      // A total order over the two NIC paths gives both peers the same
-      // server/client split without an extra negotiation round.
-      role_(context_ && context_->device().topology_name < key_.peer_nic_path
-                ? kRoleServer
-                : kRoleClient),
+      // The active RPC caller creates the client channel. The passive RPC
+      // handler creates the server channel, matching the bootstrap direction.
+      role_(key_.remote_topology_id < 0 ? kRoleServer : kRoleClient),
       channel_name_base_(buildChannelNameBase(
           channel_name_prefix_,
           context_ ? context_->device().topology_name : std::string(),
@@ -176,19 +174,7 @@ Status NpuUrmaEndpoint::failLocked(Status status) {
     return status;
 }
 
-Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
-                                uint32_t timeout_ms) {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (state() == State::kReady) {
-        // Workers that shared an in-progress incarnation arrive here one at a
-        // time. The first caller has already completed the connection.
-        if (peer_.endpoint_generation == peer.endpoint_generation) {
-            return Status::OK();
-        }
-        return Status::InvalidArgument(
-            "endpoint is already connected to a different peer "
-            "incarnation" LOC_MARK);
-    }
+Status NpuUrmaEndpoint::startLocked(const NpuUrmaBootstrapDesc& peer) {
     if (state() != State::kUninitialized && state() != State::kHandshaking) {
         return Status::InvalidArgument(
             "endpoint is not connectable in its current state" LOC_MARK);
@@ -290,7 +276,7 @@ Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
 
     // #region debug-point A:final-edge-and-role
     LOG(INFO) << "[DEBUG] sessionId=npu-urma-channel-create "
-              << "runId=pre-fix hypothesisId=A,C "
+              << "runId=post-fix hypothesisId=A,C "
               << "location=endpoint.cpp:before_create "
               << "msg=final_npu_urma_channel_spec data.local_nic="
               << context_->device().topology_name << " data.local_eid="
@@ -310,11 +296,43 @@ Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
     if (!status.ok()) return failLocked(status);
 
     state_.store(State::kConnecting, std::memory_order_release);
+    peer_ = peer;
+    peer_generation_.store(peer.endpoint_generation,
+                           std::memory_order_release);
+    lifecycle_status_ = Status::OK();
+    return Status::OK();
+}
+
+Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
+                                uint32_t timeout_ms, bool wait_for_ready) {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    if (state() == State::kReady) {
+        // Workers that shared an in-progress incarnation arrive here one at a
+        // time. The first caller has already completed the connection.
+        if (peer_.endpoint_generation == peer.endpoint_generation) {
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+            "endpoint is already connected to a different peer "
+            "incarnation" LOC_MARK);
+    }
+
+    if (state() == State::kConnecting) {
+        if (peer_.endpoint_generation != peer.endpoint_generation) {
+            return Status::InvalidArgument(
+                "endpoint is connecting to a different peer incarnation" LOC_MARK);
+        }
+    } else {
+        auto status = startLocked(peer);
+        if (!status.ok()) return status;
+    }
+    if (!wait_for_ready) return Status::OK();
+
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (true) {
         std::vector<ChannelStatus> statuses;
-        status = adapter_->driveChannels(channels_, statuses);
+        auto status = adapter_->driveChannels(channels_, statuses);
         if (!status.ok()) return failLocked(status);
 
         bool all_ready = true;
@@ -336,10 +354,6 @@ Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    peer_ = peer;
-    peer_generation_.store(peer.endpoint_generation,
-                           std::memory_order_release);
-    lifecycle_status_ = Status::OK();
     state_.store(State::kReady, std::memory_order_release);
     return Status::OK();
 }

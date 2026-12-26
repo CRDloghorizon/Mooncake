@@ -214,6 +214,21 @@ struct NpuUrmaTransport::Impl {
             return status;
         }
 
+        // The passive side returned after creating its server channels so this
+        // active client could create its side. Complete the passive READY wait
+        // with a second bootstrap now that the native handshake can finish.
+        status = ControlClient::bootstrapNpuUrma(
+            request.remote_segment->rpc_server_addr, local_desc, peer_desc);
+        if (!status.ok()) {
+            retireEndpoint(candidate);
+            return status;
+        }
+        status = candidate->connect(peer_desc, params.handshake_timeout_ms);
+        if (!status.ok()) {
+            if (candidate->failed()) retireEndpoint(candidate);
+            return status;
+        }
+
         endpoint = std::move(candidate);
         return Status::OK();
     }
@@ -279,8 +294,13 @@ struct NpuUrmaTransport::Impl {
         if (retired) (void)retired->retire();
 
         if (!endpoint->ready()) {
-            auto status =
-                endpoint->connect(request, params.handshake_timeout_ms);
+            // First create the server channels and reply without waiting, so
+            // the active client can create its side. The repeated bootstrap
+            // then waits for both native endpoints to become ready.
+            const bool wait_for_ready =
+                endpoint->state() == npu_urma::NpuUrmaEndpoint::State::kConnecting;
+            auto status = endpoint->connect(
+                request, params.handshake_timeout_ms, wait_for_ready);
             if (!status.ok()) {
                 {
                     std::lock_guard<std::mutex> lock(passive_mutex);

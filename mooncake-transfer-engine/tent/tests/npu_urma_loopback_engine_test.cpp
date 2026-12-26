@@ -291,13 +291,13 @@ TEST(NpuUrmaEndpointStoreTest, InProgressEndpointIsShared) {
     EXPECT_EQ(store.size(), 1u);
 }
 
-TEST(NpuUrmaEndpointTest, ReadyConnectIsIdempotentForSamePeer) {
+TEST(NpuUrmaEndpointTest, TwoPhaseConnectIsReadyAndIdempotentForSamePeer) {
     auto adapter = npu_urma::createLoopbackHcommAdapter();
 
     npu_urma::DiscoveredEndpoint local_device;
     local_device.user_dev_id = 0;
     local_device.phy_dev_id = 0;
-    local_device.topology_name = "npu:local";
+    local_device.topology_name = "a:local";
     local_device.eid_hex = routeEid(0x00);
     ASSERT_TRUE(npu_urma::HexToEid(local_device.eid_hex, local_device.eid));
     local_device.dst_eid = routeEid(0x40);
@@ -308,7 +308,7 @@ TEST(NpuUrmaEndpointTest, ReadyConnectIsIdempotentForSamePeer) {
     npu_urma::DiscoveredEndpoint remote_device;
     remote_device.user_dev_id = 0;
     remote_device.host_placement = true;
-    remote_device.topology_name = "host:peer";
+    remote_device.topology_name = "z:peer";
     remote_device.eid_hex = local_device.dst_eid;
     ASSERT_TRUE(npu_urma::HexToEid(remote_device.eid_hex, remote_device.eid));
     remote_device.dst_eid = local_device.eid_hex;
@@ -327,19 +327,33 @@ TEST(NpuUrmaEndpointTest, ReadyConnectIsIdempotentForSamePeer) {
 
     npu_urma::NpuUrmaEndpointKey remote_key;
     remote_key.local_topology_id = 1;
-    remote_key.remote_segment_id = 43;
-    remote_key.remote_topology_id = 0;
+    remote_key.remote_segment_id = LOCAL_SEGMENT_ID;
+    remote_key.remote_topology_id = -1;
     remote_key.peer_nic_path = local_device.topology_name;
     auto remote_endpoint = std::make_shared<npu_urma::NpuUrmaEndpoint>(
         remote_key, remote_context, adapter, 2, "test", 0, 0,
         npu_urma::kQosUnset);
 
+    EXPECT_EQ(local_endpoint->role(), npu_urma::kRoleClient);
+    EXPECT_EQ(remote_endpoint->role(), npu_urma::kRoleServer);
+
+    NpuUrmaBootstrapDesc local_desc;
+    ASSERT_TRUE(local_endpoint
+                    ->makeBootstrapDesc("local", local_device.topology_name,
+                                        remote_device.topology_name, 1, local_desc)
+                    .ok());
     NpuUrmaBootstrapDesc peer;
     ASSERT_TRUE(remote_endpoint
                     ->makeBootstrapDesc("remote", remote_device.topology_name,
                                         local_device.topology_name, 1, peer)
                     .ok());
+
+    ASSERT_TRUE(remote_endpoint->connect(local_desc, 1000, false).ok());
+    EXPECT_EQ(remote_endpoint->state(),
+              npu_urma::NpuUrmaEndpoint::State::kConnecting);
     ASSERT_TRUE(local_endpoint->connect(peer, 1000).ok());
+    ASSERT_TRUE(remote_endpoint->connect(local_desc, 1000).ok());
+    EXPECT_TRUE(remote_endpoint->ready());
     EXPECT_TRUE(local_endpoint->connect(peer, 1000).ok())
         << "a caller sharing the completed incarnation must not reconnect it";
     EXPECT_EQ(local_endpoint->peerGeneration(), remote_endpoint->generation());

@@ -15,25 +15,34 @@
 ## Hypotheses & Verification
 | ID | Hypothesis | Likelihood | Effort | Evidence |
 |----|------------|------------|--------|----------|
-| A | The final selected endpoints are not the reciprocal NPU 6/NPU 7 FM edge used by first-check. | Medium | Low | INCONCLUSIVE: candidate publication is visible, but both sides' final path-selected peer EIDs are not yet captured. |
-| B | The RPC/worker thread calling HcommChannelCreate lacks the expected ACL current device/context. | High | Low | INCONCLUSIVE: openEndpoint sets the device only on its calling thread; createChannels currently has no same-thread device/context evidence. |
-| C | Passive-client-before-active-server channel creation differs from first-check and causes rc=15. | Medium | Low | INCONCLUSIVE: static order is compatible with this hypothesis, but both sides' native call timestamps are missing. |
+| A | The final selected endpoints are not the reciprocal NPU 6/NPU 7 FM edge used by first-check. | Medium | Low | REJECTED: target dev7:eid2 ...f807 names dev6 ...d806, and dev6 ...d806 names dev7 ...f807; both directions match exactly. |
+| B | The RPC/worker thread calling HcommChannelCreate lacks the expected ACL current device/context. | High | Low | CONFIRMED: target RPC thread expected device 7 but reported current_device=-1, device_rc=107002, current_context=0 and context_rc=107002 immediately before rc=15. |
+| C | Passive-client/active-server role direction and synchronous RPC ordering differ from first-check and prevent a valid handshake. | Medium | Low | CONFIRMED for the direction/ordering mismatch: target passive endpoint is client while the active NPU 6 endpoint is server; passive connect also waits before the RPC reply that lets the active side create. Its independent contribution to native rc=15 remains unisolated. |
 | D | Creating six channels at once triggers a resource or implementation difference from the one-channel first-check. | Medium | Medium | INCONCLUSIVE: current example uses six channels; no one-channel control has been run. |
 
 ## Log Evidence
 - User pre-fix log: initiator published seven direct NPU 6 edges and one D2H edge. This is candidate publication, not seven simultaneous D2D channel connections.
 - User pre-fix log: dev6:eid2 local EID ends d806 and dst_eid ends f807; they are not identical. The native create failure is returned through the target bootstrap RPC with rc=15.
 - Static first-check comparison: run_firstcheck.sh selects one reciprocal pair from /etc/hixlep/ub_endpoint_npu_<id>.json and explicitly passes both EIDs; TENT publishes all candidates and uses EdgePairUsable at transfer time.
+- 2026-12-26 17:54:29 target pre-fix GLOG: dev7:eid2 ...f807 and dev6:eid2 ...d806 are exact reciprocal endpoints. The passive target has role=client, port=42155 and channels=6.
+- 2026-12-26 17:54:29 target pre-fix GLOG: expected_device=7 but current_device=-1, device_rc=107002, current_context=0 and context_rc=107002 on the RPC thread immediately before HcommChannelCreate returned rc=15.
 
 ## Instrumentation
 - `endpoint.cpp:before_create`: logs the final local/peer NIC and EIDs, reciprocal dst_eids, role, selected hcomm port, channel count and thread id (hypotheses A/C).
 - `hcomm_adapter.cpp:before_create`: logs expected/current ACL device, current ACL context and return codes, channel count and thread id immediately before HcommChannelCreate (hypotheses B/C/D).
-- Both points use runId=pre-fix and the existing GLOG sink. No selection, channel-count, context or connection-order behavior was changed.
+- Both points use the existing GLOG sink. The captured failing run used runId=pre-fix; the retained instrumentation now uses runId=post-fix for comparison.
+
+## Minimal Fix
+- `hcomm_adapter.cpp`: call aclrtSetDevice(real->userDevId()) on the actual RPC/worker thread immediately before building the native channel descriptors.
+- `endpoint.cpp`: derive active endpoints as hcomm clients and passive endpoints as hcomm servers from the endpoint key, rather than lexical NIC-name ordering.
+- `endpoint.cpp` and `npu_urma_transport.cpp`: let the passive server create channels and reply in kConnecting; after the active client creates and reaches READY, a second bootstrap completes the passive READY wait. No detached handshake thread was added.
+- `npu_urma_loopback_engine_test.cpp`: cover active-client/passive-server roles and the two-phase create/READY sequence, including idempotent reuse.
+- Local check: git diff --check passed. No local build/test binary or Ascend toolchain is available; pre-commit is not installed. Hardware post-fix verification remains pending.
 
 ## Verification Conclusion
-No root cause is confirmed yet. Instrumentation must capture final local/peer EIDs, role, port, channel count, thread identity, ACL device and current context immediately before HcommChannelCreate on both sides.
+Pre-fix evidence rejects incorrect endpoint selection and confirms the missing ACL device/context on the native channel-creation thread. It also confirms the active-server/passive-client direction mismatch and a synchronous RPC ordering problem. The minimal fix must bind the device on the creation thread, assign active=client/passive=server, and split passive channel creation from READY completion so both sides can create before either waits. Post-fix hardware evidence is still required.
 
 ## Final Evidence Gate
-- **Evidence Sources**: User-provided pre-fix log; pending instrumented Ascend-host GLOG output.
-- **progress_status**: collecting
-- **Hypothesis Conclusions**: A=INCONCLUSIVE, B=INCONCLUSIVE, C=INCONCLUSIVE, D=INCONCLUSIVE
+- **Evidence Sources**: User-provided 2026-12-26 17:54:29 Ascend-host GLOG output; instrumented endpoint.cpp and hcomm_adapter.cpp source locations.
+- **progress_status**: analyzed
+- **Hypothesis Conclusions**: A=REJECTED, B=CONFIRMED, C=CONFIRMED for direction/ordering (INCONCLUSIVE as an independent native rc=15 cause), D=INCONCLUSIVE
