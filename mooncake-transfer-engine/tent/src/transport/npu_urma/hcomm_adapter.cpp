@@ -21,6 +21,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -458,6 +459,22 @@ class RealHcommAdapter final : public HcommAdapter {
             descs[i].channelName = spec.name.c_str();
         }
 
+        // #region debug-point B:channel-acl-context
+        int32_t current_device = -1;
+        const aclError device_rc = aclrtGetDevice(&current_device);
+        aclrtContext current_context = nullptr;
+        const aclError context_rc = aclrtGetCurrentContext(&current_context);
+        LOG(INFO) << "[DEBUG] sessionId=npu-urma-channel-create "
+                  << "runId=pre-fix hypothesisId=B,C,D "
+                  << "location=hcomm_adapter.cpp:before_create "
+                  << "msg=native_channel_acl_state data.expected_device="
+                  << real->userDevId() << " data.current_device=" << current_device
+                  << " data.device_rc=" << device_rc
+                  << " data.current_context=" << current_context
+                  << " data.context_rc=" << context_rc
+                  << " data.channel_count=" << specs.size()
+                  << " data.thread=" << std::this_thread::get_id();
+        // #endregion
         std::vector<ChannelHandle> handles(specs.size(), 0);
         const int32_t rc = HcommChannelCreate(
             real->handle(), engine, descs.data(),

@@ -288,6 +288,21 @@ Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
         specs.push_back(std::move(spec));
     }
 
+    // #region debug-point A:final-edge-and-role
+    LOG(INFO) << "[DEBUG] sessionId=npu-urma-channel-create "
+              << "runId=pre-fix hypothesisId=A,C "
+              << "location=endpoint.cpp:before_create "
+              << "msg=final_npu_urma_channel_spec data.local_nic="
+              << context_->device().topology_name << " data.local_eid="
+              << local_key.comm_id << " data.peer_nic=" << key_.peer_nic_path
+              << " data.peer_eid=" << remote_key.comm_id
+              << " data.local_dst_eid=" << local_key.dst_eid
+              << " data.peer_dst_eid=" << remote_key.dst_eid
+              << " data.role=" << (role_ == kRoleServer ? "server" : "client")
+              << " data.port=" << specs.front().port
+              << " data.channel_count=" << specs.size()
+              << " data.thread=" << std::this_thread::get_id();
+    // #endregion
     std::vector<ChannelPtr> channels;
     auto status =
         adapter_->createChannels(context_->handle(), specs, channels);
