@@ -295,6 +295,10 @@ void AicpuLauncher::shutdown() noexcept {
         ContextGuard guard(context_);
         if (stream_ != nullptr) {
             (void)aclrtSynchronizeStream(stream_);
+            // Tear the stream down before unloading the binary: the stream
+            // still references the kernel functions it dispatched.
+            (void)aclrtDestroyStream(stream_);
+            stream_ = nullptr;
         }
         if (status_ != nullptr) {
             (void)aclrtFree(status_);
@@ -303,10 +307,6 @@ void AicpuLauncher::shutdown() noexcept {
         if (binary_ != nullptr) {
             (void)aclrtBinaryUnLoad(binary_);
             binary_ = nullptr;
-        }
-        if (stream_ != nullptr) {
-            (void)aclrtDestroyStream(stream_);
-            stream_ = nullptr;
         }
     }
     write_ = nullptr;

@@ -519,7 +519,6 @@ int main(int argc, char** argv) {
     ret = aclrtSetDevice(g_deviceLogicId);
     if (ret != ACL_ERROR_NONE) {
         LOG(ERROR) << "Failed to set device ACL";
-        (void)aclFinalize();
         return ret;
     }
 
@@ -534,10 +533,8 @@ int main(int argc, char** argv) {
         LOG(ERROR) << "Unsupported mode: must be 'initiator' or 'target'";
         result = -1;
     }
-    const aclError finalize_rc = aclFinalize();
-    if (finalize_rc != ACL_ERROR_NONE) {
-        LOG(ERROR) << "aclFinalize failed, rc=" << finalize_rc;
-        if (result == 0) result = finalize_rc;
-    }
+    // Match transfer_engine_ascend_direct_perf: CANN's runtime destructor
+    // releases its global state at process exit. Calling aclFinalize() here
+    // and then letting the runtime destructor run again corrupts the heap.
     return result;
 }
