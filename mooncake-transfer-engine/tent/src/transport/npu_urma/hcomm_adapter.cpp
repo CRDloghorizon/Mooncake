@@ -20,6 +20,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -476,7 +477,7 @@ class RealHcommAdapter final : public HcommAdapter {
         aclrtContext current_context = nullptr;
         const aclError context_rc = aclrtGetCurrentContext(&current_context);
         LOG(INFO) << "[DEBUG] sessionId=npu-urma-channel-create "
-                  << "runId=post-fix hypothesisId=B,C,D "
+                  << "runId=single-channel hypothesisId=B,C,D "
                   << "location=hcomm_adapter.cpp:before_create "
                   << "msg=native_channel_acl_state data.expected_device="
                   << real->userDevId() << " data.current_device=" << current_device
@@ -600,6 +601,21 @@ class RealHcommAdapter final : public HcommAdapter {
             // Anything at or above FAILED_INTERNAL is a handshake failure.
             statuses[i].failed = native[i] >= 2;
         }
+        // #region debug-point E:native-handshake-status
+        std::ostringstream native_states;
+        for (size_t i = 0; i < native.size(); ++i) {
+            if (i != 0) native_states << ',';
+            native_states << native[i];
+        }
+        LOG_EVERY_N(INFO, 1000)
+            << "[DEBUG] sessionId=npu-urma-channel-create "
+            << "runId=single-channel hypothesisId=D,E,F "
+            << "location=hcomm_adapter.cpp:drive_channels "
+            << "msg=native_channel_status data.get_status_rc=" << rc
+            << " data.native_states=" << native_states.str()
+            << " data.channel_count=" << channels.size()
+            << " data.thread=" << std::this_thread::get_id();
+        // #endregion
         return Status::OK();
     }
 

@@ -276,7 +276,7 @@ Status NpuUrmaEndpoint::startLocked(const NpuUrmaBootstrapDesc& peer) {
 
     // #region debug-point A:final-edge-and-role
     LOG(INFO) << "[DEBUG] sessionId=npu-urma-channel-create "
-              << "runId=post-fix hypothesisId=A,C "
+              << "runId=single-channel hypothesisId=A,C "
               << "location=endpoint.cpp:before_create "
               << "msg=final_npu_urma_channel_spec data.local_nic="
               << context_->device().topology_name << " data.local_eid="
@@ -286,7 +286,12 @@ Status NpuUrmaEndpoint::startLocked(const NpuUrmaBootstrapDesc& peer) {
               << " data.peer_dst_eid=" << remote_key.dst_eid
               << " data.role=" << (role_ == kRoleServer ? "server" : "client")
               << " data.port=" << specs.front().port
+              << " data.local_listen_port=" << context_->listenPort()
+              << " data.peer_listen_port=" << peer.listen_port
+              << " data.channel_name_base=" << channel_name_base_
               << " data.channel_count=" << specs.size()
+              << " data.sq_depth=" << sq_depth_
+              << " data.scq_depth=" << scq_depth_ << " data.qos=" << qos_
               << " data.thread=" << std::this_thread::get_id();
     // #endregion
     std::vector<ChannelPtr> channels;

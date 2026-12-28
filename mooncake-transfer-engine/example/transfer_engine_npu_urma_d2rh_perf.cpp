@@ -70,8 +70,8 @@ using mooncake::tent::TransferEngine;
 using mooncake::tent::TransferStatus;
 using mooncake::tent::TransferStatusEnum;
 
-constexpr uint32_t kWorkerCount = 6;
-constexpr uint32_t kChannelPerEndpoint = 6;
+constexpr uint32_t kWorkerCount = 1;
+constexpr uint32_t kChannelPerEndpoint = 1;
 constexpr size_t kMaxCorrectnessBytes = 1 << 20;
 constexpr size_t kMaxSlicesPerTask = 64 * 1024;
 
@@ -276,15 +276,6 @@ class NpuUrmaPerfExample {
             }
             if (!selected) continue;
             names.push_back(endpoint.topology_name);
-            std::cout << "ROLE_ENDPOINT,mode=" << FLAGS_mode
-                      << ",name=" << endpoint.topology_name
-                      << ",placement="
-                      << (endpoint.host_placement ? "host" : "device")
-                      << ",eid=" << endpoint.eid_hex
-                      << ",dst_eid=" << endpoint.dst_eid
-                      << ",user_dev_id=" << endpoint.user_dev_id
-                      << ",phy_dev_id=" << endpoint.phy_dev_id
-                      << ",ub_device=" << endpoint.ub_device_name << std::endl;
         }
         if (names.empty()) {
             return Status::InvalidArgument(

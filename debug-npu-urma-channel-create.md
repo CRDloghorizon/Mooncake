@@ -18,7 +18,9 @@
 | A | The final selected endpoints are not the reciprocal NPU 6/NPU 7 FM edge used by first-check. | Medium | Low | REJECTED: target dev7:eid2 ...f807 names dev6 ...d806, and dev6 ...d806 names dev7 ...f807; both directions match exactly. |
 | B | The RPC/worker thread calling HcommChannelCreate lacks the expected ACL current device/context. | High | Low | CONFIRMED: target RPC thread expected device 7 but reported current_device=-1, device_rc=107002, current_context=0 and context_rc=107002 immediately before rc=15. |
 | C | Passive-client/active-server role direction and synchronous RPC ordering differ from first-check and prevent a valid handshake. | Medium | Low | CONFIRMED for the direction/ordering mismatch: target passive endpoint is client while the active NPU 6 endpoint is server; passive connect also waits before the RPC reply that lets the active side create. Its independent contribution to native rc=15 remains unisolated. |
-| D | Creating six channels at once triggers a resource or implementation difference from the one-channel first-check. | Medium | Medium | INCONCLUSIVE: current example uses six channels; no one-channel control has been run. |
+| D | Creating six channels at once triggers a resource or implementation difference from the one-channel first-check. | Medium | Medium | INCONCLUSIVE: both sides now create six channels successfully, but none becomes READY; no one-channel control has been run. |
+| E | The passive server does not poll channel status while the active client polls, so the native handshake cannot advance. | High | Low | INCONCLUSIVE: the active client polls for ten seconds while the passive server waits for a second RPC that only happens after active READY. Native status values are not yet logged. |
+| F | Channel names or descriptor fields differ between peers despite successful creation. | Low | Low | INCONCLUSIVE: role, port, EIDs, depths and qos match first-check; full channel names and native status values are not yet logged. |
 
 ## Log Evidence
 - User pre-fix log: initiator published seven direct NPU 6 edges and one D2H edge. This is candidate publication, not seven simultaneous D2D channel connections.
@@ -26,11 +28,16 @@
 - Static first-check comparison: run_firstcheck.sh selects one reciprocal pair from /etc/hixlep/ub_endpoint_npu_<id>.json and explicitly passes both EIDs; TENT publishes all candidates and uses EdgePairUsable at transfer time.
 - 2026-12-26 17:54:29 target pre-fix GLOG: dev7:eid2 ...f807 and dev6:eid2 ...d806 are exact reciprocal endpoints. The passive target has role=client, port=42155 and channels=6.
 - 2026-12-26 17:54:29 target pre-fix GLOG: expected_device=7 but current_device=-1, device_rc=107002, current_context=0 and context_rc=107002 on the RPC thread immediately before HcommChannelCreate returned rc=15.
+- 2026-12-26 18:14:44 post-fix GLOG: target is server and initiator is client, both use port 39347, both have the expected current ACL device and non-null context, and both successfully create six AICPU_TS channels. The original rc=15 is absent.
+- 2026-12-26 18:14:54 post-fix GLOG: the active client times out waiting for channel READY. The second passive bootstrap is therefore not reached. aclrtSynchronizeStream rc=507018 occurs later during failed endpoint cleanup and is not yet a primary cause.
 
 ## Instrumentation
 - `endpoint.cpp:before_create`: logs the final local/peer NIC and EIDs, reciprocal dst_eids, role, selected hcomm port, channel count and thread id (hypotheses A/C).
 - `hcomm_adapter.cpp:before_create`: logs expected/current ACL device, current ACL context and return codes, channel count and thread id immediately before HcommChannelCreate (hypotheses B/C/D).
-- Both points use the existing GLOG sink. The captured failing run used runId=pre-fix; the retained instrumentation now uses runId=post-fix for comparison.
+- `endpoint.cpp:before_create`: now also logs local/peer listen ports, channel_name_base, sq/scq depths and qos for descriptor comparison (hypothesis F).
+- `hcomm_adapter.cpp:drive_channels`: logs HcommChannelGetStatus rc and all native status values on the first and every 1000th poll (hypotheses D/E/F).
+- Both creation points use the existing GLOG sink. The captured failing run used runId=pre-fix; the next control uses runId=single-channel.
+- The performance example is temporarily reduced to one worker and one channel per endpoint for the first-check control; transport defaults remain six.
 
 ## Minimal Fix
 - `hcomm_adapter.cpp`: call aclrtSetDevice(real->userDevId()) on the actual RPC/worker thread immediately before building the native channel descriptors.
