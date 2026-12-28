@@ -29,6 +29,8 @@ namespace mooncake::tent::npu_urma {
 namespace {
 
 constexpr const char* kKernelJsonName = "tent_npu_urma_aicpu_kernel.json";
+// ACL_ERROR_RT_CONTEXT_NULL: the calling thread has no current ACL context.
+constexpr int32_t kAclContextNull = 107002;
 
 Status aclError(const char* what, int32_t rc) {
     return Status::InternalError(std::string(what) + " failed, rc=" +
@@ -81,6 +83,12 @@ class ContextGuard {
    public:
     explicit ContextGuard(aclrtContext context) : context_(context) {
         int32_t rc = aclrtGetCurrentContext(&previous_);
+        if (rc == kAclContextNull) {
+            // A fresh worker/background thread has no current context yet.
+            // There is nothing to restore afterwards; bind ours below.
+            previous_ = nullptr;
+            rc = ACL_SUCCESS;
+        }
         if (rc != ACL_SUCCESS) {
             rc_ = rc;
             return;
@@ -115,7 +123,10 @@ Status AicpuLauncher::initialize(int32_t user_dev_id) {
         return Status::InvalidArgument(
             "AICPU launcher needs a valid user device id" LOC_MARK);
     }
-    int32_t rc = aclrtCreateContext(&context_, user_dev_id);
+    user_dev_id_ = user_dev_id;
+    int32_t rc = aclrtSetDevice(user_dev_id);
+    if (rc != ACL_SUCCESS) return aclError("aclrtSetDevice", rc);
+    rc = aclrtCreateContext(&context_, user_dev_id);
     if (rc != ACL_SUCCESS) return aclError("aclrtCreateContext", rc);
 
     ContextGuard guard(context_);
@@ -183,6 +194,12 @@ Status AicpuLauncher::makeCurrent() {
         return Status::InternalError(
             "AICPU launcher has no ACL context" LOC_MARK);
     }
+    if (user_dev_id_ >= 0) {
+        const int32_t set_device_rc = aclrtSetDevice(user_dev_id_);
+        if (set_device_rc != ACL_SUCCESS) {
+            return aclError("aclrtSetDevice", set_device_rc);
+        }
+    }
     const int32_t rc = aclrtSetCurrentContext(context_);
     if (rc != ACL_SUCCESS) return aclError("aclrtSetCurrentContext", rc);
     return Status::OK();
@@ -215,10 +232,20 @@ Status AicpuLauncher::execute(AicpuOperation operation, uint64_t thread,
     if (func == nullptr) {
         return Status::InternalError("missing AICPU kernel function" LOC_MARK);
     }
+    // A launcher created on one thread can be executed on another (for
+    // example the channel-0 launcher allocated during createChannels). A
+    // thread that never called aclrtSetDevice has no current context and
+    // aclrtGetCurrentContext fails with ACL_ERROR_RT_CONTEXT_NULL, so bind
+    // the device on the executing thread before switching contexts.
+    int32_t rc = ACL_SUCCESS;
+    if (user_dev_id_ >= 0) {
+        rc = aclrtSetDevice(user_dev_id_);
+        if (rc != ACL_SUCCESS) return aclError("aclrtSetDevice", rc);
+    }
     ContextGuard guard(context_);
     if (!guard.ok()) return aclError("aclrtSetCurrentContext", guard.rc());
 
-    int32_t rc = aclrtMemset(status_, sizeof(int32_t), 0xFF, sizeof(int32_t));
+    rc = aclrtMemset(status_, sizeof(int32_t), 0xFF, sizeof(int32_t));
     if (rc != ACL_SUCCESS) return aclError("aclrtMemset(AICPU status)", rc);
     AicpuParams param{thread, channel, 0, 0, length,
                       reinterpret_cast<uint64_t>(status_)};
@@ -262,6 +289,9 @@ Status AicpuLauncher::execute(AicpuOperation operation, uint64_t thread,
 
 void AicpuLauncher::shutdown() noexcept {
     if (context_ != nullptr) {
+        if (user_dev_id_ >= 0) {
+            (void)aclrtSetDevice(user_dev_id_);
+        }
         ContextGuard guard(context_);
         if (stream_ != nullptr) {
             (void)aclrtSynchronizeStream(stream_);

@@ -51,6 +51,7 @@ class AicpuLauncher {
     aclrtFuncHandle function(AicpuOperation operation) const noexcept;
 
     bool initialized_{false};
+    int32_t user_dev_id_{-1};
     aclrtContext context_{nullptr};
     aclrtStream stream_{nullptr};
     aclrtBinHandle binary_{nullptr};
