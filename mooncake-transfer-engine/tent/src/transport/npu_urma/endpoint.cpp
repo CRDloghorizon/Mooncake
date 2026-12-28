@@ -411,7 +411,11 @@ void NpuUrmaEndpoint::startHandshakeDriver(uint32_t timeout_ms) {
     if (handshake_thread_.joinable()) return;
     stop_handshake_.store(false, std::memory_order_release);
     handshake_thread_ = std::thread([this, timeout_ms]() {
-        (void)waitUntilReady(timeout_ms);
+        auto status = waitUntilReady(timeout_ms);
+        if (!status.ok() && !stop_handshake_.load(std::memory_order_acquire)) {
+            LOG(ERROR) << "NPU URMA background handshake failed: "
+                       << status.ToString();
+        }
     });
 }
 

@@ -213,6 +213,7 @@ class RealChannel final : public Channel {
 
     [[nodiscard]] ChannelHandle handle() const noexcept { return handle_; }
     [[nodiscard]] ThreadHandle thread() const noexcept { return thread_; }
+    [[nodiscard]] int32_t userDevId() const noexcept { return user_dev_id_; }
     Status prepareLauncher() {
         if (launcher_) return Status::OK();
         auto launcher = std::make_unique<AicpuLauncher>();
@@ -592,6 +593,7 @@ class RealHcommAdapter final : public HcommAdapter {
         std::vector<RealChannel*> real_channels;
         handles.reserve(channels.size());
         real_channels.reserve(channels.size());
+        int32_t user_dev_id = -1;
         for (const auto& channel : channels) {
             auto* real = dynamic_cast<RealChannel*>(channel.get());
             if (real == nullptr || !real->valid()) {
@@ -599,6 +601,19 @@ class RealHcommAdapter final : public HcommAdapter {
             }
             handles.push_back(real->handle());
             real_channels.push_back(real);
+            if (user_dev_id < 0) user_dev_id = real->userDevId();
+        }
+        // The driver may run HcommChannelGetStatus on a worker, RPC or
+        // background handshake thread that has no current ACL device yet.
+        // hcomm requires the device bound on the calling thread.
+        if (user_dev_id >= 0) {
+            const int32_t set_device_rc = aclrtSetDevice(user_dev_id);
+            if (set_device_rc != ACL_SUCCESS) {
+                return Status::InternalError(
+                    "aclrtSetDevice(" + std::to_string(user_dev_id) +
+                    ") before HcommChannelGetStatus failed, rc=" +
+                    std::to_string(set_device_rc) + LOC_MARK);
+            }
         }
 
         std::vector<int32_t> native(handles.size(), 0);
@@ -642,6 +657,23 @@ class RealHcommAdapter final : public HcommAdapter {
 
     Status destroyChannels(std::vector<ChannelPtr>& channels) override {
         Status first_error = Status::OK();
+        int32_t user_dev_id = -1;
+        for (auto& channel : channels) {
+            auto* real = dynamic_cast<RealChannel*>(channel.get());
+            if (real != nullptr && real->userDevId() >= 0) {
+                user_dev_id = real->userDevId();
+                break;
+            }
+        }
+        if (user_dev_id >= 0) {
+            const int32_t set_device_rc = aclrtSetDevice(user_dev_id);
+            if (set_device_rc != ACL_SUCCESS) {
+                return Status::InternalError(
+                    "aclrtSetDevice(" + std::to_string(user_dev_id) +
+                    ") before HcommChannelDestroy failed, rc=" +
+                    std::to_string(set_device_rc) + LOC_MARK);
+            }
+        }
         std::vector<ChannelPtr> remaining;
         for (auto& channel : channels) {
             auto* real = dynamic_cast<RealChannel*>(channel.get());
