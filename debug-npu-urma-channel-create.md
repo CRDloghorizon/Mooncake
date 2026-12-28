@@ -36,8 +36,8 @@
 - `hcomm_adapter.cpp:before_create`: logs expected/current ACL device, current ACL context and return codes, channel count and thread id immediately before HcommChannelCreate (hypotheses B/C/D).
 - `endpoint.cpp:before_create`: now also logs local/peer listen ports, channel_name_base, sq/scq depths and qos for descriptor comparison (hypothesis F).
 - `hcomm_adapter.cpp:drive_channels`: logs HcommChannelGetStatus rc and all native status values on the first and every 1000th poll (hypotheses D/E/F).
-- Both creation points use the existing GLOG sink. The captured failing run used runId=pre-fix; the next control uses runId=single-channel.
-- The performance example is temporarily reduced to one worker and one channel per endpoint for the first-check control; transport defaults remain six.
+- Both creation points use the existing GLOG sink. The captured failing run used runId=pre-fix; the rewritten classic-style performance example uses runId=classic-perf.
+- The performance example was rewritten to follow transfer_engine_ascend_direct_perf and renamed to transfer_engine_npu_urma_perf. It no longer overrides worker/channel counts, so transport defaults remain six and the temporary one-channel control is no longer active.
 
 ## Minimal Fix
 - `hcomm_adapter.cpp`: call aclrtSetDevice(real->userDevId()) on the actual RPC/worker thread immediately before building the native channel descriptors.

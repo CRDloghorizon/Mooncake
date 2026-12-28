@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "tent/common/status.h"
@@ -100,6 +101,12 @@ class NpuUrmaEndpoint final
     Status connect(const NpuUrmaBootstrapDesc& peer, uint32_t timeout_ms,
                    bool wait_for_ready = true);
 
+    // Keeps driving the native handshake in the background after a
+    // wait_for_ready=false connect. Both hcomm peers advance the socket state
+    // machine only when HcommChannelGetStatus is polled, so the passive side
+    // must keep polling while the active side polls its own channels.
+    void startHandshakeDriver(uint32_t timeout_ms);
+
     // Admission to the posting path is synchronized with retirement: once
     // kDestroying is visible no new work can acquire the endpoint.
     [[nodiscard]] bool tryAcquireOutstanding(uint64_t bytes = 0) noexcept;
@@ -150,6 +157,8 @@ class NpuUrmaEndpoint final
     static uint64_t allocateGeneration() noexcept;
     Status failLocked(Status status);
     Status startLocked(const NpuUrmaBootstrapDesc& peer);
+    Status waitUntilReady(uint32_t timeout_ms);
+    void stopHandshakeDriver();
     [[nodiscard]] std::string channelName(size_t index) const;
 
     const NpuUrmaEndpointKey key_;
@@ -168,7 +177,17 @@ class NpuUrmaEndpoint final
     std::vector<ChannelPtr> channels_;
     NpuUrmaBootstrapDesc peer_;
     Status lifecycle_status_;
+    // True only after HcommChannelGetStatus reported every channel READY,
+    // which is also when hcomm launches the AICPU channel-init kernel that
+    // fills the channel contexts with usable device handles. Before that the
+    // contexts are zeroed and OnThread operations must not touch them.
+    bool channels_ready_{false};
     bool native_quiesced_{false};
+    // Serializes whoever polls HcommChannelGetStatus for this incarnation.
+    std::mutex handshake_driver_mutex_;
+    std::mutex handshake_thread_mutex_;
+    std::thread handshake_thread_;
+    std::atomic<bool> stop_handshake_{false};
     std::atomic<State> state_{State::kUninitialized};
     std::atomic<uint64_t> peer_generation_{0};
     std::atomic<uint64_t> outstanding_xfers_{0};

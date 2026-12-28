@@ -276,7 +276,7 @@ Status NpuUrmaEndpoint::startLocked(const NpuUrmaBootstrapDesc& peer) {
 
     // #region debug-point A:final-edge-and-role
     LOG(INFO) << "[DEBUG] sessionId=npu-urma-channel-create "
-              << "runId=single-channel hypothesisId=A,C "
+              << "runId=classic-perf hypothesisId=A,C "
               << "location=endpoint.cpp:before_create "
               << "msg=final_npu_urma_channel_spec data.local_nic="
               << context_->device().topology_name << " data.local_eid="
@@ -300,6 +300,7 @@ Status NpuUrmaEndpoint::startLocked(const NpuUrmaBootstrapDesc& peer) {
     channels_ = std::move(channels);
     if (!status.ok()) return failLocked(status);
 
+    channels_ready_ = false;
     state_.store(State::kConnecting, std::memory_order_release);
     peer_ = peer;
     peer_generation_.store(peer.endpoint_generation,
@@ -310,47 +311,91 @@ Status NpuUrmaEndpoint::startLocked(const NpuUrmaBootstrapDesc& peer) {
 
 Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
                                 uint32_t timeout_ms, bool wait_for_ready) {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (state() == State::kReady) {
-        // Workers that shared an in-progress incarnation arrive here one at a
-        // time. The first caller has already completed the connection.
-        if (peer_.endpoint_generation == peer.endpoint_generation) {
-            return Status::OK();
-        }
-        return Status::InvalidArgument(
-            "endpoint is already connected to a different peer "
-            "incarnation" LOC_MARK);
-    }
-
-    if (state() == State::kConnecting) {
-        if (peer_.endpoint_generation != peer.endpoint_generation) {
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        const State current = state();
+        if (current == State::kReady) {
+            // Workers that shared an in-progress incarnation arrive here one
+            // at a time. The first caller has already completed the
+            // connection.
+            if (peer_.endpoint_generation == peer.endpoint_generation) {
+                return Status::OK();
+            }
             return Status::InvalidArgument(
-                "endpoint is connecting to a different peer incarnation" LOC_MARK);
+                "endpoint is already connected to a different peer "
+                "incarnation" LOC_MARK);
         }
-    } else {
-        auto status = startLocked(peer);
-        if (!status.ok()) return status;
-    }
-    if (!wait_for_ready) return Status::OK();
 
+        if (current == State::kConnecting) {
+            if (peer_.endpoint_generation != peer.endpoint_generation) {
+                return Status::InvalidArgument(
+                    "endpoint is connecting to a different peer incarnation" LOC_MARK);
+            }
+        } else if (current == State::kFailed) {
+            return lifecycle_status_.ok()
+                       ? Status::InternalError("endpoint has failed" LOC_MARK)
+                       : lifecycle_status_;
+        } else {
+            auto status = startLocked(peer);
+            if (!status.ok()) return status;
+        }
+        if (!wait_for_ready) return Status::OK();
+    }
+    return waitUntilReady(timeout_ms);
+}
+
+Status NpuUrmaEndpoint::waitUntilReady(uint32_t timeout_ms) {
+    // Only one caller may poll HcommChannelGetStatus for this endpoint at a
+    // time. A second bootstrap RPC or a worker sharing this incarnation waits
+    // here until the driver finishes and observes the resulting state.
+    std::lock_guard<std::mutex> driver_lock(handshake_driver_mutex_);
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (true) {
-        std::vector<ChannelStatus> statuses;
-        auto status = adapter_->driveChannels(channels_, statuses);
-        if (!status.ok()) return failLocked(status);
-
-        bool all_ready = true;
-        for (const auto& channel_status : statuses) {
-            if (channel_status.failed) {
-                return failLocked(Status::InternalError(
-                    "hcomm channel handshake failed, native=" +
-                    std::to_string(channel_status.native) + LOC_MARK));
-            }
-            if (!channel_status.ready) all_ready = false;
+        if (stop_handshake_.load(std::memory_order_acquire)) {
+            return Status::InternalError(
+                "NPU URMA handshake was stopped" LOC_MARK);
         }
-        if (all_ready) break;
+
+        std::vector<ChannelStatus> statuses;
+        {
+            std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+            const State current = state();
+            if (current == State::kReady) return Status::OK();
+            if (current != State::kConnecting) {
+                return lifecycle_status_.ok()
+                           ? Status::InvalidArgument(
+                                 "endpoint is not connecting" LOC_MARK)
+                           : lifecycle_status_;
+            }
+
+            auto status = adapter_->driveChannels(channels_, statuses);
+            if (!status.ok()) return failLocked(status);
+
+            bool all_ready = !statuses.empty();
+            for (const auto& channel_status : statuses) {
+                if (channel_status.failed) {
+                    return failLocked(Status::InternalError(
+                        "hcomm channel handshake failed, native=" +
+                        std::to_string(channel_status.native) + LOC_MARK));
+                }
+                if (!channel_status.ready) all_ready = false;
+            }
+            if (all_ready) {
+                channels_ready_ = true;
+                state_.store(State::kReady, std::memory_order_release);
+                return Status::OK();
+            }
+        }
         if (std::chrono::steady_clock::now() >= deadline) {
+            std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+            if (state() == State::kReady) return Status::OK();
+            if (state() != State::kConnecting) {
+                return lifecycle_status_.ok()
+                           ? Status::InvalidArgument(
+                                 "endpoint is not connecting" LOC_MARK)
+                           : lifecycle_status_;
+            }
             return failLocked(Status::TimedOut(
                 "hcomm channel handshake did not become ready" LOC_MARK));
         }
@@ -358,9 +403,26 @@ Status NpuUrmaEndpoint::connect(const NpuUrmaBootstrapDesc& peer,
         // keeps a slow peer from spinning a core.
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+}
 
-    state_.store(State::kReady, std::memory_order_release);
-    return Status::OK();
+void NpuUrmaEndpoint::startHandshakeDriver(uint32_t timeout_ms) {
+    if (state() != State::kConnecting) return;
+    std::lock_guard<std::mutex> lock(handshake_thread_mutex_);
+    if (handshake_thread_.joinable()) return;
+    stop_handshake_.store(false, std::memory_order_release);
+    handshake_thread_ = std::thread([this, timeout_ms]() {
+        (void)waitUntilReady(timeout_ms);
+    });
+}
+
+void NpuUrmaEndpoint::stopHandshakeDriver() {
+    stop_handshake_.store(true, std::memory_order_release);
+    std::thread thread;
+    {
+        std::lock_guard<std::mutex> lock(handshake_thread_mutex_);
+        thread = std::move(handshake_thread_);
+    }
+    if (thread.joinable()) thread.join();
 }
 
 bool NpuUrmaEndpoint::tryAcquireOutstanding(uint64_t bytes) noexcept {
@@ -394,6 +456,7 @@ void NpuUrmaEndpoint::releaseOutstanding(uint64_t bytes) noexcept {
 }
 
 Status NpuUrmaEndpoint::retire() {
+    stopHandshakeDriver();
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (state() == State::kDestroyed || state() == State::kDestroying) {
         return Status::OK();
@@ -403,6 +466,7 @@ Status NpuUrmaEndpoint::retire() {
 }
 
 Status NpuUrmaEndpoint::quiesce(std::vector<Completed>& completed) {
+    stopHandshakeDriver();
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     if (state() == State::kDestroyed) return Status::OK();
     state_.store(State::kDestroying, std::memory_order_release);
@@ -411,24 +475,31 @@ Status NpuUrmaEndpoint::quiesce(std::vector<Completed>& completed) {
         return Status::OK();
     }
 
-    if (!native_quiesced_) {
+    // A never-READY channel still holds the zeroed HcommAicpuChannelCtx
+    // returned by HcommChannelCreate: hcomm only launches the device-side
+    // channel-init kernel after every channel reports READY. Calling fence or
+    // drain on it would dispatch an AICPU kernel that dereferences the
+    // uninitialized handle. Nothing was posted either, so destroy directly.
+    if (channels_ready_) {
+        if (!native_quiesced_) {
+            for (const auto& channel : channels_) {
+                auto status = adapter_->fence(channel);
+                if (!status.ok()) {
+                    // No drain guarantee: keep every channel alive so the
+                    // caller can retry, and never release buffers here.
+                    lifecycle_status_ = status;
+                    return status;
+                }
+            }
+            native_quiesced_ = true;
+        }
+
         for (const auto& channel : channels_) {
-            auto status = adapter_->fence(channel);
+            auto status = adapter_->poll(channel, completed);
             if (!status.ok()) {
-                // No drain guarantee: keep every channel alive so the caller
-                // can retry, and never release buffers here.
                 lifecycle_status_ = status;
                 return status;
             }
-        }
-        native_quiesced_ = true;
-    }
-
-    for (const auto& channel : channels_) {
-        auto status = adapter_->poll(channel, completed);
-        if (!status.ok()) {
-            lifecycle_status_ = status;
-            return status;
         }
     }
 

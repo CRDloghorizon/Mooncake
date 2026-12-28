@@ -16,6 +16,7 @@
 
 #include <glog/logging.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -228,6 +229,14 @@ class RealChannel final : public Channel {
         destroyed_ = true;
         handle_ = 0;
     }
+    // Set only after HcommChannelGetStatus reported the whole batch READY;
+    // hcomm launches the device-side channel-init kernel at that point and the
+    // handle becomes usable from an AICPU kernel. Before that the ctx is
+    // zeroed memory and OnThread operations must not touch it.
+    [[nodiscard]] bool ready() const noexcept {
+        return ready_.load(std::memory_order_acquire);
+    }
+    void markReady() noexcept { ready_.store(true, std::memory_order_release); }
     [[nodiscard]] std::mutex& mutex() noexcept { return mutex_; }
     [[nodiscard]] std::deque<uint64_t>& tokens() noexcept { return tokens_; }
 
@@ -236,6 +245,7 @@ class RealChannel final : public Channel {
     ThreadHandle thread_{0};
     int32_t user_dev_id_{-1};
     bool destroyed_{false};
+    std::atomic<bool> ready_{false};
     std::mutex mutex_;
     std::unique_ptr<AicpuLauncher> launcher_;
     // Submission order is the only completion order hcomm can express.
@@ -477,7 +487,7 @@ class RealHcommAdapter final : public HcommAdapter {
         aclrtContext current_context = nullptr;
         const aclError context_rc = aclrtGetCurrentContext(&current_context);
         LOG(INFO) << "[DEBUG] sessionId=npu-urma-channel-create "
-                  << "runId=single-channel hypothesisId=B,C,D "
+                  << "runId=classic-perf hypothesisId=B,C,D "
                   << "location=hcomm_adapter.cpp:before_create "
                   << "msg=native_channel_acl_state data.expected_device="
                   << real->userDevId() << " data.current_device=" << current_device
@@ -579,13 +589,16 @@ class RealHcommAdapter final : public HcommAdapter {
         if (channels.empty()) return Status::OK();
 
         std::vector<ChannelHandle> handles;
+        std::vector<RealChannel*> real_channels;
         handles.reserve(channels.size());
+        real_channels.reserve(channels.size());
         for (const auto& channel : channels) {
             auto* real = dynamic_cast<RealChannel*>(channel.get());
             if (real == nullptr || !real->valid()) {
                 return Status::InvalidArgument("invalid channel" LOC_MARK);
             }
             handles.push_back(real->handle());
+            real_channels.push_back(real);
         }
 
         std::vector<int32_t> native(handles.size(), 0);
@@ -594,12 +607,20 @@ class RealHcommAdapter final : public HcommAdapter {
             native.data());
         if (rc != kHcommOk) return mapError("HcommChannelGetStatus", rc);
 
+        bool all_ready = !native.empty();
         for (size_t i = 0; i < native.size(); ++i) {
             statuses[i].native = native[i];
             statuses[i].ready = native[i] == 0;
             statuses[i].connecting = native[i] == 1;
             // Anything at or above FAILED_INTERNAL is a handshake failure.
             statuses[i].failed = native[i] >= 2;
+            if (!statuses[i].ready) all_ready = false;
+        }
+        if (all_ready) {
+            // hcomm ran the channel-init kernel synchronously inside
+            // HcommChannelGetStatus once every channel was READY, so each
+            // device ctx now carries its initialized device handle.
+            for (RealChannel* real : real_channels) real->markReady();
         }
         // #region debug-point E:native-handshake-status
         std::ostringstream native_states;
@@ -609,7 +630,7 @@ class RealHcommAdapter final : public HcommAdapter {
         }
         LOG_EVERY_N(INFO, 1000)
             << "[DEBUG] sessionId=npu-urma-channel-create "
-            << "runId=single-channel hypothesisId=D,E,F "
+            << "runId=classic-perf hypothesisId=D,E,F "
             << "location=hcomm_adapter.cpp:drive_channels "
             << "msg=native_channel_status data.get_status_rc=" << rc
             << " data.native_states=" << native_states.str()
@@ -670,6 +691,10 @@ class RealHcommAdapter final : public HcommAdapter {
         auto* real = dynamic_cast<RealChannel*>(channel.get());
         if (real == nullptr || !real->valid()) {
             return Status::InvalidArgument("invalid channel" LOC_MARK);
+        }
+        if (!real->ready()) {
+            return Status::InvalidArgument(
+                "hcomm channel is not ready" LOC_MARK);
         }
         // Validate before crossing the native boundary so a malformed batch
         // never leaves a partially posted prefix behind.
@@ -743,6 +768,10 @@ class RealHcommAdapter final : public HcommAdapter {
         if (real == nullptr || !real->valid()) {
             return Status::InvalidArgument("invalid channel" LOC_MARK);
         }
+        if (!real->ready()) {
+            return Status::InvalidArgument(
+                "hcomm channel is not ready" LOC_MARK);
+        }
         int32_t rc = 0;
         if (real->thread() != 0) {
             auto status = real->prepareLauncher();
@@ -771,6 +800,10 @@ class RealHcommAdapter final : public HcommAdapter {
         auto* real = dynamic_cast<RealChannel*>(channel.get());
         if (real == nullptr || !real->valid()) {
             return Status::InvalidArgument("invalid channel" LOC_MARK);
+        }
+        if (!real->ready()) {
+            return Status::InvalidArgument(
+                "hcomm channel is not ready" LOC_MARK);
         }
         int32_t rc = 0;
         if (real->thread() != 0) {

@@ -31,6 +31,8 @@ namespace {
 std::atomic<uint64_t> g_read_requests{0};
 std::atomic<uint64_t> g_write_requests{0};
 std::atomic<uint64_t> g_bytes{0};
+std::atomic<uint64_t> g_poll_calls{0};
+std::atomic<uint64_t> g_fence_calls{0};
 std::atomic<uint64_t> g_next_channel_id{1};
 
 bool envEnabled(const char* name) {
@@ -246,6 +248,7 @@ class LoopbackHcommAdapter final : public HcommAdapter {
 
     Status poll(const ChannelPtr& channel,
                 std::vector<Completed>& completed) override {
+        g_poll_calls.fetch_add(1, std::memory_order_relaxed);
         auto* loopback = dynamic_cast<LoopbackChannel*>(channel.get());
         if (loopback == nullptr || !loopback->valid()) {
             return Status::InvalidArgument("invalid channel" LOC_MARK);
@@ -263,6 +266,7 @@ class LoopbackHcommAdapter final : public HcommAdapter {
     }
 
     Status fence(const ChannelPtr& channel) override {
+        g_fence_calls.fetch_add(1, std::memory_order_relaxed);
         auto* loopback = dynamic_cast<LoopbackChannel*>(channel.get());
         if (loopback == nullptr || !loopback->valid()) {
             return Status::InvalidArgument("invalid channel" LOC_MARK);
@@ -289,6 +293,8 @@ LoopbackStats loopbackStats() {
     stats.read_requests = g_read_requests.load(std::memory_order_relaxed);
     stats.write_requests = g_write_requests.load(std::memory_order_relaxed);
     stats.bytes = g_bytes.load(std::memory_order_relaxed);
+    stats.poll_calls = g_poll_calls.load(std::memory_order_relaxed);
+    stats.fence_calls = g_fence_calls.load(std::memory_order_relaxed);
     return stats;
 }
 
@@ -296,6 +302,8 @@ void resetLoopbackStats() {
     g_read_requests.store(0, std::memory_order_relaxed);
     g_write_requests.store(0, std::memory_order_relaxed);
     g_bytes.store(0, std::memory_order_relaxed);
+    g_poll_calls.store(0, std::memory_order_relaxed);
+    g_fence_calls.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace mock

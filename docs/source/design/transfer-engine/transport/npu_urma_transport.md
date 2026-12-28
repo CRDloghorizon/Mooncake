@@ -4,14 +4,12 @@ The TENT NPU URMA transport is located at `Mooncake/mooncake-transfer-engine/ten
 
 ## Overview
 
-The transport supports Device-to-Device (D2D) and Device-to-Host (D2H) transfers within the supported UB CTP supernode topology. The manual example at `mooncake-transfer-engine/example/transfer_engine_npu_urma_d2rh_perf.cpp` uses the same roles and block-size sweep as `transfer_engine_ascend_direct_perf`:
+The transport supports Device-to-Device (D2D) and Device-to-Host (D2H) transfers within the supported UB CTP supernode topology. The manual example at `mooncake-transfer-engine/example/transfer_engine_npu_urma_perf.cpp` follows the same allocation, warm-up, and measurement flow as `transfer_engine_ascend_direct_perf`:
 
-- The **target** publishes one Device or Host buffer.
-- The **initiator** opens the target segment, checks the payload with a WRITE followed by a READ, and then measures one batch per block size.
+- The **target** publishes a warm-up buffer and one Device or Host buffer per block size.
+- The **initiator** opens the target segment, submits one warm-up request using the selected operation, and then measures one batch per block size.
 - `--block_iteration` doubles the request size after each measured iteration.
 - The initiator publishes both direct and host-route Device edges. Reciprocal EID matching selects the route compatible with the target, so no peer device ID or hand-written EID is required.
-
-The executable is named `transfer_engine_npu_urma_d2rh_perf` for historical reasons; it now covers both D2D and D2H.
 
 ### Additional Dependencies
 
@@ -31,14 +29,13 @@ Run the following commands from the Mooncake repository root on an Ascend Linux 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 
 cmake -S . -B build-npu-urma \
-  -DWITH_TE=ON \
   -DUSE_TENT=ON \
   -DUSE_ASCEND_DIRECT=ON \
   -DUSE_NPU_URMA=ON \
   -DBUILD_EXAMPLES=ON
 
 cmake --build build-npu-urma \
-  --target transfer_engine_npu_urma_d2rh_perf \
+  --target transfer_engine_npu_urma_perf \
             tent_npu_urma_aicpu_package -j
 
 cmake --install build-npu-urma
@@ -51,12 +48,12 @@ The install step deploys the AICPU kernel package and JSON under the sourced CAN
 Set the example path for the commands below:
 
 ```bash
-BIN=build-npu-urma/mooncake-transfer-engine/example/transfer_engine_npu_urma_d2rh_perf
+BIN=build-npu-urma/mooncake-transfer-engine/example/transfer_engine_npu_urma_perf
 ```
 
 ## Test Cases
 
-The examples below use NPU 6 as the initiator and NPU 7 as the target. Use two terminals and start the target first. `--segment_id` must match the target's `--local_server_name`; `TARGET_READY` prints the same segment name.
+The examples below use NPU 6 as the initiator and NPU 7 as the target. Use two terminals and start the target first. `--segment_id` must match the target's `--local_server_name`; the target's `Target ready` log prints the same segment name.
 
 ### D2D: NPU 6 Device Memory to NPU 7 Device Memory
 
@@ -78,7 +75,7 @@ $BIN \
 The target reports its published Device buffer:
 
 ```text
-TARGET_READY,segment=127.0.0.1:12345,...,location=npu:7
+Target ready: segment=127.0.0.1:12345,location=npu:7
 ```
 
 **Start the initiator on NPU 6:**
@@ -95,12 +92,6 @@ $BIN \
   --block_iteration=10 \
   --slice_size=65536 \
   --segment_id=127.0.0.1:12345
-```
-
-`REMOTE_BUFFER` must report the NPU 7 Device buffer:
-
-```text
-REMOTE_BUFFER,segment=127.0.0.1:12345,...,location=npu:7
 ```
 
 ### D2H: NPU 6 Device Memory to Target Host DRAM
@@ -126,7 +117,7 @@ $BIN \
 The target now reports a Host buffer:
 
 ```text
-TARGET_READY,segment=127.0.0.1:12345,...,location=cpu:0
+Target ready: segment=127.0.0.1:12345,location=cpu:0
 ```
 
 **Start the initiator on NPU 6:**
@@ -145,12 +136,6 @@ $BIN \
   --segment_id=127.0.0.1:12345
 ```
 
-`REMOTE_BUFFER` must report the Host buffer:
-
-```text
-REMOTE_BUFFER,segment=127.0.0.1:12345,...,location=cpu:0
-```
-
 ### READ Direction and Quick Smoke Test
 
 The commands above use `--operation=write`, so data moves from the initiator's NPU 6 Device buffer to the target Device or Host buffer. Changing the initiator to `--operation=read` reverses the direction:
@@ -164,36 +149,31 @@ For a quick single-size smoke test, use `--block_size=65536 --block_iteration=1`
 
 | Option | Description | Default |
 |----------|-------------|---------|
-| `--local_server_name` | Local segment name and P2P RPC endpoint in `<host>:<port>` form | `127.0.0.1:12345` |
+| `--local_server_name` | Local segment name and P2P RPC endpoint in `<host>:<port>` form | `10.20.130.154:12345` |
 | `--metadata_server` | Metadata service; this example supports `P2PHANDSHAKE` only | `P2PHANDSHAKE` |
 | `--mode` | `target` or `initiator` | `initiator` |
 | `--operation` | `write` or `read` | `write` |
-| `--segment_id` | Target segment name, normally the target's `--local_server_name` | `127.0.0.1:12345` |
+| `--segment_id` | Target segment name, normally the target's `--local_server_name` | `10.20.130.154:12346` |
 | `--device_logicid` | ACL user device ID of this process | `0` |
 | `--target_host_mem` | Allocate and publish the target buffer as `cpu:0`; target only | `false` |
 | `--block_size` | Initial Request size in bytes | `32768` |
 | `--batch_size` | Number of Requests in one measured batch | `32` |
 | `--block_iteration` | Number of measurements; the Request size doubles each time | `10` |
 | `--slice_size` | NPU URMA hcomm slice size in bytes | `65536` |
-| `--transfer_timeout_ms` | Timeout for one batch in milliseconds | `30000` |
 | `--report_unit` | Throughput unit: `GB`, `GiB`, `Gb`, `MB`, `MiB`, `Mb`, `KB`, `KiB`, or `Kb` | `GB` |
 | `--report_precision` | Number of digits after the decimal point | `2` |
 
-### Output and Payload Verification
+### Warm-up and Output
 
-Before measuring bandwidth, the initiator performs a WRITE, reads the same target range into a separate Device buffer, and compares every payload byte. A successful check prints:
-
-```text
-CORRECTNESS PASS,bytes=<bytes>,mismatches=0
-```
+Before measuring bandwidth, the initiator submits one request to the target's warm-up buffer using the operation selected by `--operation`. This matches the Ascend Direct example and does not perform a separate WRITE/READ payload comparison.
 
 Each measured iteration prints the Ascend Direct-compatible throughput format:
 
 ```text
-Test completed: duration <microseconds>us, block size <KiB>KB, total size <KiB>KB , throughput <rate>, slice_size=<bytes>
+Test completed: duration <microseconds>us, block size <KiB>KB, total size <KiB>KB , throughput <rate>
 ```
 
-Failed, timed-out, or partially completed batches do not produce a bandwidth result. The reported throughput is the batch payload bytes divided by the measured batch duration. With `--block_size=16384 --block_iteration=10`, the sweep covers 16 KiB through 8 MiB and each side's main buffer is approximately 512 MiB.
+Failed or timed-out batches stop the example without printing a bandwidth result for that iteration. The reported throughput is the batch payload bytes divided by the measured batch duration. With `--block_size=16384 --block_iteration=10`, the sweep covers 16 KiB through 8 MiB. The largest per-iteration buffer is 512 MiB with the default batch size of 32.
 
 ## Important Notes
 
@@ -201,7 +181,7 @@ Failed, timed-out, or partially completed batches do not produce a bandwidth res
 
 2. **AICPU package required**: Device channels execute hcomm OnThread operations inside an AICPU kernel. A successful build alone does not deploy that kernel; run `cmake --install build-npu-urma` before testing.
 
-3. **Route verification**: Check `ROLE_ENDPOINT`, `TARGET_READY`, and `REMOTE_BUFFER` before comparing results. D2D must show Device endpoints and an `npu:N` target location. D2H must show a Host target and a `cpu:0` target location.
+3. **Route verification**: Check the target's `Target ready` log before comparing results. D2D must show an `npu:N` target location. D2H must show a `cpu:0` target location.
 
 4. **Fair comparison with Ascend Direct**: Use the same `--block_size`, `--batch_size`, `--block_iteration`, `--operation`, and `--report_unit` on both backends. `--slice_size` is specific to NPU URMA and is independent of the Request size.
 

@@ -48,6 +48,8 @@ struct LoopbackStats {
     uint64_t read_requests{0};
     uint64_t write_requests{0};
     uint64_t bytes{0};
+    uint64_t poll_calls{0};
+    uint64_t fence_calls{0};
 };
 
 bool loopbackRequested();

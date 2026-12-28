@@ -618,11 +618,12 @@ Returns the RPC server port for this engine instance.
 
 ## NPU URMA D2D/D2H Manual Example
 
-`transfer_engine_npu_urma_d2rh_perf` is a two-process, TENT-native bandwidth
-example for an Ascend supernode. It uses the same roles and block-size sweep as
-`transfer_engine_ascend_direct_perf`: the target publishes one buffer, the
-initiator performs a WRITE/READ payload check, and then measures one batch per
-block size. `--block_iteration` doubles the request size after each iteration.
+`transfer_engine_npu_urma_perf` is a two-process, TENT-native bandwidth
+example for an Ascend supernode. It follows the same allocation, warm-up, and
+measurement flow as `transfer_engine_ascend_direct_perf`: the target publishes a
+warm-up buffer and one buffer per block size, the initiator submits one warm-up
+request using the selected operation, and then measures one batch per block
+size. `--block_iteration` doubles the request size after each iteration.
 
 Build it on an Ascend Linux host with CANN, hcomm, and the Ascend Direct build
 dependencies:
@@ -630,10 +631,10 @@ dependencies:
 ```bash
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 cmake -S . -B build-npu-urma \
-  -DWITH_TE=ON -DUSE_TENT=ON -DUSE_NPU_URMA=ON \
+  -DUSE_TENT=ON -DUSE_NPU_URMA=ON \
   -DUSE_ASCEND_DIRECT=ON -DBUILD_EXAMPLES=ON
 cmake --build build-npu-urma \
-  --target transfer_engine_npu_urma_d2rh_perf tent_npu_urma_aicpu_package -j
+  --target transfer_engine_npu_urma_perf tent_npu_urma_aicpu_package -j
 cmake --install build-npu-urma
 ```
 
@@ -647,7 +648,7 @@ channel, so D2D requires different devices.
 For D2D, start a Device target and an initiator on different NPUs:
 
 ```bash
-BIN=build-npu-urma/mooncake-transfer-engine/example/transfer_engine_npu_urma_d2rh_perf
+BIN=build-npu-urma/mooncake-transfer-engine/example/transfer_engine_npu_urma_perf
 $BIN --metadata_server=P2PHANDSHAKE --local_server_name=127.0.0.1:12345 \
   --mode=target --device_logicid=1 --operation=write \
   --block_size=16384 --batch_size=32 --block_iteration=10
@@ -671,16 +672,17 @@ A WRITE moves data from the initiator Device buffer to the target Device or
 Host buffer. A READ moves data in the reverse direction. Only the target needs
 `--target_host_mem`; the initiator publishes both its direct and host-route
 Device edges, and reciprocal EID matching selects the route compatible with the
-target. `REMOTE_BUFFER` reports the published target location. Use different
-`--local_server_name` values for the two processes and pass the target's value
-as `--segment_id`; `TARGET_READY` prints the same segment name.
+target. The target's `Target ready` log reports its segment name and memory
+location. Use different `--local_server_name` values for the two processes and
+pass the target's value as `--segment_id`.
 
 Each measured row uses the Ascend Direct example's format: duration, block size,
 total batch bytes, and throughput. `--slice_size` controls the hcomm slice size
-independently of the Request size. Failed, timed-out, or partially completed
-batches do not produce a bandwidth result. This is a manual hardware benchmark
-within the supported UB CTP supernode topology, not a CLOS benchmark. Mock
-loopback results are functional only and must not be used as bandwidth evidence.
+independently of the Request size. Failed or timed-out batches stop the example
+without producing a bandwidth result for that iteration. This is a manual
+hardware benchmark within the supported UB CTP supernode topology, not a CLOS
+benchmark. Mock loopback results are functional only and must not be used as
+bandwidth evidence.
 
 ## Type Reference
 

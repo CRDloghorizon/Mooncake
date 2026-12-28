@@ -314,6 +314,13 @@ struct NpuUrmaTransport::Impl {
                 response.reply_msg = status.ToString();
                 return -1;
             }
+            if (!wait_for_ready) {
+                // hcomm advances the socket handshake only when both peers
+                // keep calling HcommChannelGetStatus. Keep polling this side
+                // while the active peer polls its own channels, otherwise the
+                // repeated bootstrap below deadlocks waiting for READY.
+                endpoint->startHandshakeDriver(params.handshake_timeout_ms);
+            }
         }
 
         auto status = endpoint->makeBootstrapDesc(

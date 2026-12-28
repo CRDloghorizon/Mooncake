@@ -291,9 +291,146 @@ TEST(NpuUrmaEndpointStoreTest, InProgressEndpointIsShared) {
     EXPECT_EQ(store.size(), 1u);
 }
 
+struct ScopedEnvVar {
+    ScopedEnvVar(const char* name, const char* value) : name_(name) {
+        const char* old = std::getenv(name);
+        if (old != nullptr) {
+            had_old_ = true;
+            old_ = old;
+        }
+        ::setenv(name, value, /*overwrite=*/1);
+    }
+    ~ScopedEnvVar() {
+        if (had_old_) {
+            ::setenv(name_.c_str(), old_.c_str(), /*overwrite=*/1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+   private:
+    std::string name_;
+    std::string old_;
+    bool had_old_{false};
+};
+
+struct NpuUrmaEndpointPair {
+    std::shared_ptr<npu_urma::NpuUrmaEndpoint> local_endpoint;
+    std::shared_ptr<npu_urma::NpuUrmaEndpoint> remote_endpoint;
+    NpuUrmaBootstrapDesc local_desc;
+    NpuUrmaBootstrapDesc remote_desc;
+};
+
+bool makeDeviceEndpointPair(
+    const std::shared_ptr<npu_urma::HcommAdapter>& adapter,
+    NpuUrmaEndpointPair& pair) {
+    npu_urma::DiscoveredEndpoint local_device;
+    local_device.user_dev_id = 0;
+    local_device.phy_dev_id = 0;
+    local_device.topology_name = "a:local";
+    local_device.eid_hex = routeEid(0x00);
+    if (!npu_urma::HexToEid(local_device.eid_hex, local_device.eid)) {
+        return false;
+    }
+    local_device.dst_eid = routeEid(0x40);
+    auto local_context =
+        std::make_shared<npu_urma::NpuUrmaContext>(0, local_device, adapter);
+    if (!local_context->initialize().ok()) return false;
+
+    npu_urma::DiscoveredEndpoint remote_device;
+    remote_device.user_dev_id = 0;
+    remote_device.host_placement = true;
+    remote_device.topology_name = "z:peer";
+    remote_device.eid_hex = local_device.dst_eid;
+    if (!npu_urma::HexToEid(remote_device.eid_hex, remote_device.eid)) {
+        return false;
+    }
+    remote_device.dst_eid = local_device.eid_hex;
+    auto remote_context =
+        std::make_shared<npu_urma::NpuUrmaContext>(1, remote_device, adapter);
+    if (!remote_context->initialize().ok()) return false;
+
+    npu_urma::NpuUrmaEndpointKey local_key;
+    local_key.local_topology_id = 0;
+    local_key.remote_segment_id = 42;
+    local_key.remote_topology_id = 1;
+    local_key.peer_nic_path = remote_device.topology_name;
+    pair.local_endpoint = std::make_shared<npu_urma::NpuUrmaEndpoint>(
+        local_key, local_context, adapter, 2, "test", 0, 0,
+        npu_urma::kQosUnset);
+
+    npu_urma::NpuUrmaEndpointKey remote_key;
+    remote_key.local_topology_id = 1;
+    remote_key.remote_segment_id = LOCAL_SEGMENT_ID;
+    remote_key.remote_topology_id = -1;
+    remote_key.peer_nic_path = local_device.topology_name;
+    pair.remote_endpoint = std::make_shared<npu_urma::NpuUrmaEndpoint>(
+        remote_key, remote_context, adapter, 2, "test", 0, 0,
+        npu_urma::kQosUnset);
+
+    if (!pair.local_endpoint
+             ->makeBootstrapDesc("local", local_device.topology_name,
+                                 remote_device.topology_name, 1, pair.local_desc)
+             .ok()) {
+        return false;
+    }
+    if (!pair.remote_endpoint
+             ->makeBootstrapDesc("remote", remote_device.topology_name,
+                                 local_device.topology_name, 1, pair.remote_desc)
+             .ok()) {
+        return false;
+    }
+    return true;
+}
+
+TEST(NpuUrmaEndpointTest, FailedHandshakeQuiesceSkipsFenceAndDrain) {
+    ScopedEnvVar fail_handshake(npu_urma::mock::kFailHandshakeEnv, "1");
+    auto adapter = npu_urma::createLoopbackHcommAdapter();
+    NpuUrmaEndpointPair pair;
+    ASSERT_TRUE(makeDeviceEndpointPair(adapter, pair));
+
+    const Status status =
+        pair.local_endpoint->connect(pair.remote_desc, 50);
+    ASSERT_FALSE(status.ok());
+    EXPECT_TRUE(pair.local_endpoint->failed());
+
+    // Handshake failed before any channel reported READY, so quiesce must not
+    // call fence/drain on the uninitialized AICPU channel contexts.
+    npu_urma::mock::resetLoopbackStats();
+    std::vector<npu_urma::Completed> completed;
+    EXPECT_TRUE(pair.local_endpoint->quiesce(completed).ok());
+    EXPECT_EQ(pair.local_endpoint->state(),
+              npu_urma::NpuUrmaEndpoint::State::kDestroyed);
+    const auto stats = npu_urma::mock::loopbackStats();
+    EXPECT_EQ(stats.fence_calls, 0u);
+    EXPECT_EQ(stats.poll_calls, 0u);
+}
+
+TEST(NpuUrmaEndpointTest, BackgroundHandshakeDriverCompletesPassiveEndpoint) {
+    auto adapter = npu_urma::createLoopbackHcommAdapter();
+    NpuUrmaEndpointPair pair;
+    ASSERT_TRUE(makeDeviceEndpointPair(adapter, pair));
+
+    ASSERT_TRUE(
+        pair.remote_endpoint->connect(pair.local_desc, 1000, false).ok());
+    EXPECT_EQ(pair.remote_endpoint->state(),
+              npu_urma::NpuUrmaEndpoint::State::kConnecting);
+    pair.remote_endpoint->startHandshakeDriver(1000);
+
+    ASSERT_TRUE(pair.local_endpoint->connect(pair.remote_desc, 1000).ok());
+    EXPECT_TRUE(pair.local_endpoint->ready());
+    EXPECT_TRUE(
+        WaitUntil([&] { return pair.remote_endpoint->ready(); }, 1000));
+
+    std::vector<npu_urma::Completed> completed;
+    EXPECT_TRUE(pair.local_endpoint->quiesce(completed).ok());
+    EXPECT_TRUE(pair.remote_endpoint->quiesce(completed).ok());
+}
+
 TEST(NpuUrmaEndpointTest, TwoPhaseConnectIsReadyAndIdempotentForSamePeer) {
     auto adapter = npu_urma::createLoopbackHcommAdapter();
-
     npu_urma::DiscoveredEndpoint local_device;
     local_device.user_dev_id = 0;
     local_device.phy_dev_id = 0;

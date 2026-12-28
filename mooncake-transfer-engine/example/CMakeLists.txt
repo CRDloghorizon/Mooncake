@@ -46,10 +46,10 @@ if(USE_ASCEND_DIRECT)
 endif()
 
 if(USE_TENT AND USE_NPU_URMA AND USE_ASCEND_DIRECT)
-  add_executable(transfer_engine_npu_urma_d2rh_perf
-                 ${WORKSPACE}/transfer_engine_npu_urma_d2rh_perf.cpp)
+  add_executable(transfer_engine_npu_urma_perf
+                 ${WORKSPACE}/transfer_engine_npu_urma_perf.cpp)
   target_link_libraries(
-    transfer_engine_npu_urma_d2rh_perf
+    transfer_engine_npu_urma_perf
     PUBLIC tent_link_group ascendcl gflags::gflags glog::glog)
 endif()
 
