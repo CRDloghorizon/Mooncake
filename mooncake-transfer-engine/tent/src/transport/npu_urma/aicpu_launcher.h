@@ -17,6 +17,7 @@
 #define MOONCAKE_TENT_TRANSPORT_NPU_URMA_AICPU_LAUNCHER_H_
 
 #include <cstdint>
+#include <memory>
 
 #include "acl/acl_rt.h"
 #include "tent/common/status.h"
@@ -29,6 +30,8 @@ enum class AicpuOperation : uint8_t {
     kDrain,
     kFence,
 };
+
+struct AicpuKernel;
 
 // Host-side launcher for the AICPU data plane. hcomm OnThread operations run
 // only inside the device kernel; this class never calls them on the host.
@@ -55,11 +58,8 @@ class AicpuLauncher {
     bool owns_context_{false};
     aclrtContext context_{nullptr};
     aclrtStream stream_{nullptr};
-    aclrtBinHandle binary_{nullptr};
-    aclrtFuncHandle write_{nullptr};
-    aclrtFuncHandle read_{nullptr};
-    aclrtFuncHandle drain_{nullptr};
-    aclrtFuncHandle fence_{nullptr};
+    // Shared per device, ACL context and JSON path; stream/status stay local.
+    std::shared_ptr<AicpuKernel> kernel_;
     void* status_{nullptr};
 };
 

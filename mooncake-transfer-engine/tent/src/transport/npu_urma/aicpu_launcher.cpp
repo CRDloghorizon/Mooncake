@@ -19,9 +19,14 @@
 #include <glog/logging.h>
 #include <unistd.h>
 
-#include <string>
-#include <vector>
 #include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "aicpu_params.h"
 
@@ -113,6 +118,123 @@ class ContextGuard {
     int32_t rc_{ACL_SUCCESS};
 };
 
+std::mutex g_native_kernel_mutex;
+
+}  // namespace
+
+struct AicpuKernel {
+    AicpuKernel(int32_t device, aclrtContext acl_context, std::string path)
+        : user_dev_id(device), context(acl_context), json_path(std::move(path)) {}
+
+    ~AicpuKernel() {
+        if (binary == nullptr) return;
+        // Treat CANN binary management as process-wide state. Serialize unload
+        // with every load/GetFunction call, even when another device is involved.
+        std::lock_guard<std::mutex> native_lock(g_native_kernel_mutex);
+        if (user_dev_id >= 0) (void)aclrtSetDevice(user_dev_id);
+        ContextGuard guard(context);
+        const int32_t rc = aclrtBinaryUnLoad(binary);
+        LOG(INFO) << "NPU URMA AICPU kernel binary unloaded: device="
+                  << user_dev_id << " json=" << json_path << " ret=" << rc;
+    }
+
+    const int32_t user_dev_id;
+    const aclrtContext context;
+    const std::string json_path;
+    std::mutex mutex;
+    bool attempted{false};
+    Status status{Status::OK()};
+    aclrtBinHandle binary{nullptr};
+    aclrtFuncHandle write{nullptr};
+    aclrtFuncHandle read{nullptr};
+    aclrtFuncHandle drain{nullptr};
+    aclrtFuncHandle fence{nullptr};
+};
+
+namespace {
+
+struct AicpuKernelKey {
+    int32_t user_dev_id;
+    aclrtContext context;
+    std::string json_path;
+
+    bool operator<(const AicpuKernelKey& other) const {
+        if (user_dev_id != other.user_dev_id) {
+            return user_dev_id < other.user_dev_id;
+        }
+        if (context != other.context) {
+            return std::less<aclrtContext>{}(context, other.context);
+        }
+        return json_path < other.json_path;
+    }
+};
+
+std::mutex g_kernel_registry_mutex;
+std::map<AicpuKernelKey, std::weak_ptr<AicpuKernel>> g_kernel_registry;
+
+Status loadAicpuKernel(AicpuKernel& kernel) {
+    // Loading and registering functions may touch CANN's process-wide binary
+    // table. Keep these calls out of worker concurrency even for distinct
+    // devices; the table's thread safety is not part of this code's contract.
+    std::lock_guard<std::mutex> native_lock(g_native_kernel_mutex);
+    int32_t rc = aclrtSetDevice(kernel.user_dev_id);
+    if (rc != ACL_SUCCESS) return aclError("aclrtSetDevice", rc);
+    ContextGuard guard(kernel.context);
+    if (!guard.ok()) return aclError("aclrtSetCurrentContext", guard.rc());
+
+    aclrtBinaryLoadOptions options{};
+    aclrtBinaryLoadOption option{};
+    option.type = ACL_RT_BINARY_LOAD_OPT_CPU_KERNEL_MODE;
+    option.value.cpuKernelMode = 0;
+    options.numOpt = 1;
+    options.options = &option;
+    rc = aclrtBinaryLoadFromFile(kernel.json_path.c_str(), &options,
+                                 &kernel.binary);
+    if (rc != ACL_SUCCESS) return aclError("aclrtBinaryLoadFromFile", rc);
+    if ((rc = aclrtBinaryGetFunction(kernel.binary, "TentNpuUrmaAicpuWrite",
+                                     &kernel.write)) != ACL_SUCCESS ||
+        (rc = aclrtBinaryGetFunction(kernel.binary, "TentNpuUrmaAicpuRead",
+                                     &kernel.read)) != ACL_SUCCESS ||
+        (rc = aclrtBinaryGetFunction(kernel.binary, "TentNpuUrmaAicpuDrain",
+                                     &kernel.drain)) != ACL_SUCCESS ||
+        (rc = aclrtBinaryGetFunction(kernel.binary, "TentNpuUrmaAicpuFence",
+                                     &kernel.fence)) != ACL_SUCCESS) {
+        return aclError("aclrtBinaryGetFunction", rc);
+    }
+    LOG(INFO) << "NPU URMA AICPU kernel binary loaded: device="
+              << kernel.user_dev_id << " json=" << kernel.json_path;
+    return Status::OK();
+}
+
+Status acquireAicpuKernel(int32_t user_dev_id, aclrtContext context,
+                          const std::string& json_path,
+                          std::shared_ptr<AicpuKernel>& output) {
+    const AicpuKernelKey key{user_dev_id, context, json_path};
+    std::shared_ptr<AicpuKernel> kernel;
+    {
+        std::lock_guard<std::mutex> lock(g_kernel_registry_mutex);
+        auto& slot = g_kernel_registry[key];
+        kernel = slot.lock();
+        if (!kernel) {
+            kernel = std::make_shared<AicpuKernel>(user_dev_id, context,
+                                                   json_path);
+            slot = kernel;
+        }
+    }
+
+    // Only one caller attempts the load for this device/JSON incarnation.
+    // A failed incarnation expires when its callers leave, so a later channel
+    // can retry with a fresh record instead of caching the error forever.
+    std::lock_guard<std::mutex> lock(kernel->mutex);
+    if (!kernel->attempted) {
+        kernel->attempted = true;
+        kernel->status = loadAicpuKernel(*kernel);
+    }
+    if (!kernel->status.ok()) return kernel->status;
+    output = std::move(kernel);
+    return Status::OK();
+}
+
 }  // namespace
 
 AicpuLauncher::~AicpuLauncher() { shutdown(); }
@@ -166,27 +288,8 @@ Status AicpuLauncher::initialize(int32_t user_dev_id,
         shutdown();
         return status;
     }
-    aclrtBinaryLoadOptions options{};
-    aclrtBinaryLoadOption option{};
-    option.type = ACL_RT_BINARY_LOAD_OPT_CPU_KERNEL_MODE;
-    option.value.cpuKernelMode = 0;
-    options.numOpt = 1;
-    options.options = &option;
-    if ((rc = aclrtBinaryLoadFromFile(json_path.c_str(), &options, &binary_)) !=
-        ACL_SUCCESS) {
-        status = aclError("aclrtBinaryLoadFromFile", rc);
-        shutdown();
-        return status;
-    }
-    if ((rc = aclrtBinaryGetFunction(binary_, "TentNpuUrmaAicpuWrite",
-                                     &write_)) != ACL_SUCCESS ||
-        (rc = aclrtBinaryGetFunction(binary_, "TentNpuUrmaAicpuRead",
-                                     &read_)) != ACL_SUCCESS ||
-        (rc = aclrtBinaryGetFunction(binary_, "TentNpuUrmaAicpuDrain",
-                                     &drain_)) != ACL_SUCCESS ||
-        (rc = aclrtBinaryGetFunction(binary_, "TentNpuUrmaAicpuFence",
-                                     &fence_)) != ACL_SUCCESS) {
-        status = aclError("aclrtBinaryGetFunction", rc);
+    status = acquireAicpuKernel(user_dev_id_, context_, json_path, kernel_);
+    if (!status.ok()) {
         shutdown();
         return status;
     }
@@ -197,15 +300,16 @@ Status AicpuLauncher::initialize(int32_t user_dev_id,
 }
 
 aclrtFuncHandle AicpuLauncher::function(AicpuOperation operation) const noexcept {
+    if (!kernel_) return nullptr;
     switch (operation) {
         case AicpuOperation::kWrite:
-            return write_;
+            return kernel_->write;
         case AicpuOperation::kRead:
-            return read_;
+            return kernel_->read;
         case AicpuOperation::kDrain:
-            return drain_;
+            return kernel_->drain;
         case AicpuOperation::kFence:
-            return fence_;
+            return kernel_->fence;
     }
     return nullptr;
 }
@@ -295,15 +399,10 @@ void AicpuLauncher::shutdown() noexcept {
             (void)aclrtFree(status_);
             status_ = nullptr;
         }
-        if (binary_ != nullptr) {
-            (void)aclrtBinaryUnLoad(binary_);
-            binary_ = nullptr;
-        }
+        // Release the last shared binary reference only after this channel's
+        // stream and status buffer are gone. The last launcher unloads it.
+        kernel_.reset();
     }
-    write_ = nullptr;
-    read_ = nullptr;
-    drain_ = nullptr;
-    fence_ = nullptr;
     initialized_ = false;
     if (context_ != nullptr) {
         if (owns_context_) {
