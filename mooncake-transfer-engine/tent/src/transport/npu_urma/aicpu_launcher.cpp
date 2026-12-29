@@ -117,7 +117,8 @@ class ContextGuard {
 
 AicpuLauncher::~AicpuLauncher() { shutdown(); }
 
-Status AicpuLauncher::initialize(int32_t user_dev_id) {
+Status AicpuLauncher::initialize(int32_t user_dev_id,
+                                 aclrtContext shared_context) {
     if (initialized_) return Status::OK();
     if (user_dev_id < 0) {
         return Status::InvalidArgument(
@@ -126,8 +127,14 @@ Status AicpuLauncher::initialize(int32_t user_dev_id) {
     user_dev_id_ = user_dev_id;
     int32_t rc = aclrtSetDevice(user_dev_id);
     if (rc != ACL_SUCCESS) return aclError("aclrtSetDevice", rc);
-    rc = aclrtCreateContext(&context_, user_dev_id);
-    if (rc != ACL_SUCCESS) return aclError("aclrtCreateContext", rc);
+    if (shared_context != nullptr) {
+        context_ = shared_context;
+        owns_context_ = false;
+    } else {
+        rc = aclrtCreateContext(&context_, user_dev_id);
+        if (rc != ACL_SUCCESS) return aclError("aclrtCreateContext", rc);
+        owns_context_ = true;
+    }
 
     ContextGuard guard(context_);
     if (!guard.ok()) {
@@ -186,22 +193,6 @@ Status AicpuLauncher::initialize(int32_t user_dev_id) {
     initialized_ = true;
     LOG(INFO) << "NPU URMA AICPU launcher initialized: device=" << user_dev_id
               << " json=" << json_path;
-    return Status::OK();
-}
-
-Status AicpuLauncher::makeCurrent() {
-    if (context_ == nullptr) {
-        return Status::InternalError(
-            "AICPU launcher has no ACL context" LOC_MARK);
-    }
-    if (user_dev_id_ >= 0) {
-        const int32_t set_device_rc = aclrtSetDevice(user_dev_id_);
-        if (set_device_rc != ACL_SUCCESS) {
-            return aclError("aclrtSetDevice", set_device_rc);
-        }
-    }
-    const int32_t rc = aclrtSetCurrentContext(context_);
-    if (rc != ACL_SUCCESS) return aclError("aclrtSetCurrentContext", rc);
     return Status::OK();
 }
 
@@ -315,8 +306,11 @@ void AicpuLauncher::shutdown() noexcept {
     fence_ = nullptr;
     initialized_ = false;
     if (context_ != nullptr) {
-        (void)aclrtDestroyContext(context_);
+        if (owns_context_) {
+            (void)aclrtDestroyContext(context_);
+        }
         context_ = nullptr;
+        owns_context_ = false;
     }
 }
 

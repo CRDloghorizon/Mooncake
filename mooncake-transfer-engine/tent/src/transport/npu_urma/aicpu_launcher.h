@@ -40,8 +40,8 @@ class AicpuLauncher {
     AicpuLauncher(const AicpuLauncher&) = delete;
     AicpuLauncher& operator=(const AicpuLauncher&) = delete;
 
-    Status initialize(int32_t user_dev_id);
-    Status makeCurrent();
+    Status initialize(int32_t user_dev_id,
+                      aclrtContext shared_context = nullptr);
     Status execute(AicpuOperation operation, uint64_t thread, uint64_t channel,
                    uint64_t local_addr, uint64_t remote_addr, uint64_t length,
                    int32_t& native_rc);
@@ -52,6 +52,7 @@ class AicpuLauncher {
 
     bool initialized_{false};
     int32_t user_dev_id_{-1};
+    bool owns_context_{false};
     aclrtContext context_{nullptr};
     aclrtStream stream_{nullptr};
     aclrtBinHandle binary_{nullptr};

@@ -164,14 +164,40 @@ class UnavailableHcommAdapter final : public HcommAdapter {
 
 namespace {
 
+// All hcomm host calls for one endpoint must run on the same ACL context
+// that created the endpoint. Worker, RPC and background handshake threads
+// otherwise get their own default context from aclrtSetDevice(), which makes
+// HcommThreadAlloc / channel-init kernel launches fail with runtime errors.
+Status activateHcommContext(int32_t user_dev_id, aclrtContext acl_context) {
+    if (user_dev_id < 0) return Status::OK();
+    int32_t rc = aclrtSetDevice(user_dev_id);
+    if (rc != ACL_SUCCESS) {
+        return Status::InternalError(
+            "aclrtSetDevice(" + std::to_string(user_dev_id) +
+            ") failed, rc=" + std::to_string(rc) + LOC_MARK);
+    }
+    if (acl_context != nullptr) {
+        rc = aclrtSetCurrentContext(acl_context);
+        if (rc != ACL_SUCCESS) {
+            return Status::InternalError(
+                "aclrtSetCurrentContext failed, rc=" + std::to_string(rc) +
+                LOC_MARK);
+        }
+    }
+    return Status::OK();
+}
+
 // hcomm ChannelHandle is a plain value type, so the adapter owns the
 // lifetime table: the token FIFO lives with the handle and a failed destroy
 // keeps the entry alive for a later retry.
 class RealContext final : public Context {
    public:
     RealContext(EndpointHandle handle, const EndpointDesc& desc,
-                int32_t user_dev_id)
-        : handle_(handle), desc_(desc), user_dev_id_(user_dev_id) {}
+                int32_t user_dev_id, aclrtContext acl_context = nullptr)
+        : handle_(handle),
+          desc_(desc),
+          user_dev_id_(user_dev_id),
+          acl_context_(acl_context) {}
 
     [[nodiscard]] bool valid() const noexcept override {
         return handle_ != nullptr;
@@ -183,12 +209,16 @@ class RealContext final : public Context {
     [[nodiscard]] EndpointHandle handle() const noexcept { return handle_; }
     [[nodiscard]] const EndpointDesc& desc() const noexcept { return desc_; }
     [[nodiscard]] int32_t userDevId() const noexcept { return user_dev_id_; }
+    [[nodiscard]] aclrtContext aclContext() const noexcept {
+        return acl_context_;
+    }
     void setListenPort(uint16_t port) noexcept { port_ = port; }
 
    private:
     EndpointHandle handle_{nullptr};
     EndpointDesc desc_{};
     int32_t user_dev_id_{-1};
+    aclrtContext acl_context_{nullptr};
     uint16_t port_{0};
 };
 
@@ -200,11 +230,13 @@ class RealChannel final : public Channel {
    public:
     RealChannel(ChannelHandle handle, ThreadHandle thread,
                 int32_t user_dev_id = -1,
-                std::unique_ptr<AicpuLauncher> launcher = nullptr)
+                std::unique_ptr<AicpuLauncher> launcher = nullptr,
+                aclrtContext acl_context = nullptr)
         : handle_(handle),
           thread_(thread),
           user_dev_id_(user_dev_id),
-          launcher_(std::move(launcher)) {}
+          launcher_(std::move(launcher)),
+          acl_context_(acl_context) {}
 
     [[nodiscard]] bool valid() const noexcept override { return handle_ != 0; }
     [[nodiscard]] uint64_t id() const noexcept override {
@@ -214,10 +246,13 @@ class RealChannel final : public Channel {
     [[nodiscard]] ChannelHandle handle() const noexcept { return handle_; }
     [[nodiscard]] ThreadHandle thread() const noexcept { return thread_; }
     [[nodiscard]] int32_t userDevId() const noexcept { return user_dev_id_; }
+    [[nodiscard]] aclrtContext aclContext() const noexcept {
+        return acl_context_;
+    }
     Status prepareLauncher() {
         if (launcher_) return Status::OK();
         auto launcher = std::make_unique<AicpuLauncher>();
-        auto status = launcher->initialize(user_dev_id_);
+        auto status = launcher->initialize(user_dev_id_, acl_context_);
         if (!status.ok()) return status;
         launcher_ = std::move(launcher);
         return Status::OK();
@@ -249,6 +284,7 @@ class RealChannel final : public Channel {
     std::atomic<bool> ready_{false};
     std::mutex mutex_;
     std::unique_ptr<AicpuLauncher> launcher_;
+    aclrtContext acl_context_{nullptr};
     // Submission order is the only completion order hcomm can express.
     std::deque<uint64_t> tokens_;
 };
@@ -256,8 +292,14 @@ class RealChannel final : public Channel {
 class RealMemHandle final : public MemHandle {
    public:
     RealMemHandle(EndpointHandle owner, HcommMemHandle handle, uint64_t address,
-                  uint64_t length)
-        : owner_(owner), handle_(handle), address_(address), length_(length) {}
+                  uint64_t length, int32_t user_dev_id = -1,
+                  aclrtContext acl_context = nullptr)
+        : owner_(owner),
+          handle_(handle),
+          address_(address),
+          length_(length),
+          user_dev_id_(user_dev_id),
+          acl_context_(acl_context) {}
 
     [[nodiscard]] bool valid() const noexcept override {
         return handle_ != nullptr;
@@ -269,12 +311,18 @@ class RealMemHandle final : public MemHandle {
 
     [[nodiscard]] EndpointHandle owner() const noexcept { return owner_; }
     [[nodiscard]] HcommMemHandle handle() const noexcept { return handle_; }
+    [[nodiscard]] int32_t userDevId() const noexcept { return user_dev_id_; }
+    [[nodiscard]] aclrtContext aclContext() const noexcept {
+        return acl_context_;
+    }
 
    private:
     EndpointHandle owner_{nullptr};
     HcommMemHandle handle_{nullptr};
     uint64_t address_{0};
     uint64_t length_{0};
+    int32_t user_dev_id_{-1};
+    aclrtContext acl_context_{nullptr};
 };
 
 void fillEndpointDesc(const EndpointSpec& spec, EndpointDesc& desc) {
@@ -324,6 +372,13 @@ class RealHcommAdapter final : public HcommAdapter {
                 "aclrtSetDevice(" + std::to_string(spec.user_dev_id) +
                 ") failed, rc=" + std::to_string(set_device_rc) + LOC_MARK);
         }
+        aclrtContext acl_context = nullptr;
+        const aclError context_rc = aclrtGetCurrentContext(&acl_context);
+        if (context_rc != ACL_SUCCESS) {
+            return Status::InternalError(
+                "aclrtGetCurrentContext failed, rc=" +
+                std::to_string(context_rc) + LOC_MARK);
+        }
 
         EndpointDesc desc{};
         if (EndpointDescInit(&desc, 1) != kHcommOk) {
@@ -336,7 +391,8 @@ class RealHcommAdapter final : public HcommAdapter {
         if (rc != kHcommOk || handle == nullptr) {
             return mapError("HcommEndpointCreate", rc);
         }
-        context = std::make_shared<RealContext>(handle, desc, spec.user_dev_id);
+        context = std::make_shared<RealContext>(handle, desc, spec.user_dev_id,
+                                                acl_context);
         return Status::OK();
     }
 
@@ -347,6 +403,9 @@ class RealHcommAdapter final : public HcommAdapter {
             context.reset();
             return Status::OK();
         }
+        auto status =
+            activateHcommContext(real->userDevId(), real->aclContext());
+        if (!status.ok()) return status;
         const int32_t rc = HcommEndpointDestroy(real->handle());
         if (rc != kHcommOk) {
             // Keep the handle: a later retry may still succeed, and dropping
@@ -362,6 +421,9 @@ class RealHcommAdapter final : public HcommAdapter {
         if (real == nullptr || !real->valid()) {
             return Status::InvalidArgument("invalid endpoint" LOC_MARK);
         }
+        auto status =
+            activateHcommContext(real->userDevId(), real->aclContext());
+        if (!status.ok()) return status;
         uint32_t native_port = 0;
         const int32_t rc = HcommEndpointGetListenPort(real->handle(),
                                                       &native_port);
@@ -396,6 +458,9 @@ class RealHcommAdapter final : public HcommAdapter {
             return Status::InvalidArgument(
                 "memory registration needs a non-empty range" LOC_MARK);
         }
+        auto status =
+            activateHcommContext(real->userDevId(), real->aclContext());
+        if (!status.ok()) return status;
         CommMem mem{};
         mem.type = device_memory ? COMM_MEM_TYPE_DEVICE : COMM_MEM_TYPE_HOST;
         mem.addr = reinterpret_cast<void*>(address);
@@ -407,8 +472,9 @@ class RealHcommAdapter final : public HcommAdapter {
         if (rc != kHcommOk || native == nullptr) {
             return mapError("HcommMemReg", rc);
         }
-        handle = std::make_shared<RealMemHandle>(real->handle(), native,
-                                                 address, length);
+        handle = std::make_shared<RealMemHandle>(
+            real->handle(), native, address, length, real->userDevId(),
+            real->aclContext());
         return Status::OK();
     }
 
@@ -419,6 +485,9 @@ class RealHcommAdapter final : public HcommAdapter {
             handle.reset();
             return Status::OK();
         }
+        auto status =
+            activateHcommContext(real->userDevId(), real->aclContext());
+        if (!status.ok()) return status;
         const int32_t rc = HcommMemUnreg(real->owner(), real->handle());
         if (rc != kHcommOk) return mapError("HcommMemUnreg", rc);
         handle.reset();
@@ -437,15 +506,11 @@ class RealHcommAdapter final : public HcommAdapter {
         }
 
         // Channel creation may run on an RPC or worker thread rather than the
-        // thread that created the endpoint. hcomm requires a current ACL
-        // device on each calling thread.
-        const int32_t set_device_rc = aclrtSetDevice(real->userDevId());
-        if (set_device_rc != ACL_SUCCESS) {
-            return Status::InternalError(
-                "aclrtSetDevice(" + std::to_string(real->userDevId()) +
-                ") before HcommChannelCreate failed, rc=" +
-                std::to_string(set_device_rc) + LOC_MARK);
-        }
+        // thread that created the endpoint. hcomm requires the same ACL
+        // context that created the endpoint on every calling thread.
+        auto activate =
+            activateHcommContext(real->userDevId(), real->aclContext());
+        if (!activate.ok()) return activate;
 
         // The engine follows the endpoint placement, the way the vendor
         // stack picks it: a device endpoint runs on the AICPU thread
@@ -507,8 +572,9 @@ class RealHcommAdapter final : public HcommAdapter {
             // them so the caller can destroy exactly what exists.
             for (ChannelHandle handle : handles) {
                 if (handle != 0) {
-                    channels.push_back(
-                        std::make_shared<RealChannel>(handle, 0));
+                    channels.push_back(std::make_shared<RealChannel>(
+                        handle, 0, real->userDevId(), nullptr,
+                        real->aclContext()));
                 }
             }
             return mapError("HcommChannelCreate", rc);
@@ -516,18 +582,20 @@ class RealHcommAdapter final : public HcommAdapter {
 
         // Destroy what this call created when a later step fails, so no
         // channel outlives the failure without an owner.
-        auto rollback = [&handles, &channels](Status failure) {
+        auto rollback = [&handles, &channels, real](Status failure) {
             std::vector<ChannelHandle> created;
             for (ChannelHandle handle : handles) {
                 if (handle != 0) created.push_back(handle);
             }
             if (created.empty()) return failure;
+            (void)activateHcommContext(real->userDevId(), real->aclContext());
             const int32_t destroy_rc = HcommChannelDestroy(
                 created.data(), static_cast<uint32_t>(created.size()));
             if (destroy_rc != kHcommOk) {
                 for (ChannelHandle handle : created) {
-                    channels.push_back(
-                        std::make_shared<RealChannel>(handle, 0));
+                    channels.push_back(std::make_shared<RealChannel>(
+                        handle, 0, real->userDevId(), nullptr,
+                        real->aclContext()));
                 }
             }
             return failure;
@@ -549,9 +617,13 @@ class RealHcommAdapter final : public HcommAdapter {
         std::vector<ThreadHandle> threads(handles.size(), 0);
         if (engine == COMM_ENGINE_AICPU_TS) {
             first_launcher = std::make_unique<AicpuLauncher>();
-            auto status = first_launcher->initialize(real->userDevId());
+            auto status = first_launcher->initialize(real->userDevId(),
+                                                     real->aclContext());
             if (!status.ok()) return rollback(status);
-            status = first_launcher->makeCurrent();
+            // Keep hcomm's thread allocation on the endpoint's creation
+            // context, the same context that created the channels.
+            status =
+                activateHcommContext(real->userDevId(), real->aclContext());
             if (!status.ok()) return rollback(status);
 
             // One thread per channel: a worker owns one channel of every
@@ -572,7 +644,8 @@ class RealHcommAdapter final : public HcommAdapter {
         for (size_t i = 0; i < handles.size(); ++i) {
             channels.push_back(std::make_shared<RealChannel>(
                 handles[i], threads[i], real->userDevId(),
-                i == 0 ? std::move(first_launcher) : nullptr));
+                i == 0 ? std::move(first_launcher) : nullptr,
+                real->aclContext()));
         }
         LOG(INFO) << "NPU URMA channels created: engine="
                   << (engine == COMM_ENGINE_AICPU_TS ? "AICPU_TS" : "CPU")
@@ -594,6 +667,7 @@ class RealHcommAdapter final : public HcommAdapter {
         handles.reserve(channels.size());
         real_channels.reserve(channels.size());
         int32_t user_dev_id = -1;
+        aclrtContext acl_context = nullptr;
         for (const auto& channel : channels) {
             auto* real = dynamic_cast<RealChannel*>(channel.get());
             if (real == nullptr || !real->valid()) {
@@ -601,20 +675,18 @@ class RealHcommAdapter final : public HcommAdapter {
             }
             handles.push_back(real->handle());
             real_channels.push_back(real);
-            if (user_dev_id < 0) user_dev_id = real->userDevId();
-        }
-        // The driver may run HcommChannelGetStatus on a worker, RPC or
-        // background handshake thread that has no current ACL device yet.
-        // hcomm requires the device bound on the calling thread.
-        if (user_dev_id >= 0) {
-            const int32_t set_device_rc = aclrtSetDevice(user_dev_id);
-            if (set_device_rc != ACL_SUCCESS) {
-                return Status::InternalError(
-                    "aclrtSetDevice(" + std::to_string(user_dev_id) +
-                    ") before HcommChannelGetStatus failed, rc=" +
-                    std::to_string(set_device_rc) + LOC_MARK);
+            if (user_dev_id < 0 && real->userDevId() >= 0) {
+                user_dev_id = real->userDevId();
+                acl_context = real->aclContext();
+            } else if (acl_context == nullptr) {
+                acl_context = real->aclContext();
             }
         }
+        // The driver may run HcommChannelGetStatus on a worker, RPC or
+        // background handshake thread. hcomm requires the device and the
+        // endpoint's creation context bound on the calling thread.
+        auto activate = activateHcommContext(user_dev_id, acl_context);
+        if (!activate.ok()) return activate;
 
         std::vector<int32_t> native(handles.size(), 0);
         const int32_t rc = HcommChannelGetStatus(
@@ -658,22 +730,17 @@ class RealHcommAdapter final : public HcommAdapter {
     Status destroyChannels(std::vector<ChannelPtr>& channels) override {
         Status first_error = Status::OK();
         int32_t user_dev_id = -1;
+        aclrtContext acl_context = nullptr;
         for (auto& channel : channels) {
             auto* real = dynamic_cast<RealChannel*>(channel.get());
             if (real != nullptr && real->userDevId() >= 0) {
                 user_dev_id = real->userDevId();
-                break;
+                acl_context = real->aclContext();
+                if (acl_context != nullptr) break;
             }
         }
-        if (user_dev_id >= 0) {
-            const int32_t set_device_rc = aclrtSetDevice(user_dev_id);
-            if (set_device_rc != ACL_SUCCESS) {
-                return Status::InternalError(
-                    "aclrtSetDevice(" + std::to_string(user_dev_id) +
-                    ") before HcommChannelDestroy failed, rc=" +
-                    std::to_string(set_device_rc) + LOC_MARK);
-            }
-        }
+        auto activate = activateHcommContext(user_dev_id, acl_context);
+        if (!activate.ok()) return activate;
         std::vector<ChannelPtr> remaining;
         for (auto& channel : channels) {
             auto* real = dynamic_cast<RealChannel*>(channel.get());
