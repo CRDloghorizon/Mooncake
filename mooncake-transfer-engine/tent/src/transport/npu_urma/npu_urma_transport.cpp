@@ -276,7 +276,7 @@ struct NpuUrmaTransport::Impl {
                     passive_endpoints.erase(it);
                 }
             }
-            if (!endpoint) {
+            if (!endpoint && !retired) {
                 npu_urma::NpuUrmaEndpointKey endpoint_key;
                 endpoint_key.local_topology_id = local->topologyId();
                 endpoint_key.remote_segment_id = LOCAL_SEGMENT_ID;
@@ -291,7 +291,27 @@ struct NpuUrmaTransport::Impl {
                 passive_endpoints[key] = endpoint;
             }
         }
-        if (retired) (void)retired->retire();
+        if (retired) {
+            // Destroy the failed incarnation before any new channel set may
+            // reuse its channel names and listen port. Report the failure now
+            // instead of creating a second endpoint in the same request.
+            (void)retired->retire();
+            std::vector<npu_urma::Completed> drained;
+            auto status = retired->quiesce(drained);
+            if (!status.ok()) {
+                LOG(WARNING) << "NPU URMA failed passive endpoint cleanup: "
+                             << status.ToString();
+            }
+            response.reply_msg =
+                "passive NPU URMA endpoint failed; retry after reconnect";
+            return -1;
+        }
+
+        LOG(INFO) << "NPU URMA bootstrap request: local="
+                  << local->device().topology_name
+                  << " peer=" << request.local_nic_path
+                  << " state=" << static_cast<int>(endpoint->state())
+                  << " ready=" << endpoint->ready();
 
         if (!endpoint->ready()) {
             // First create the server channels and reply without waiting, so
@@ -331,6 +351,11 @@ struct NpuUrmaTransport::Impl {
             response.reply_msg = status.ToString();
             return -1;
         }
+        LOG(INFO) << "NPU URMA bootstrap reply: local="
+                  << local->device().topology_name
+                  << " peer=" << request.local_nic_path
+                  << " state=" << static_cast<int>(endpoint->state())
+                  << " ready=" << endpoint->ready();
         return 0;
     }
 
