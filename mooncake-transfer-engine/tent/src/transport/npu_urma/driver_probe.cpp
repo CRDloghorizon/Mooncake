@@ -318,7 +318,7 @@ bool matchesFilter(const ProbeOptions& options,
 }
 
 void appendWarning(ProbeReport* report, std::string warning) {
-    LOG(WARNING) << "[npu_urma] " << warning;
+    VLOG(1) << "[npu_urma] " << warning;
     if (report != nullptr) report->warnings.push_back(std::move(warning));
 }
 

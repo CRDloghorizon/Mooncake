@@ -133,7 +133,7 @@ bool selectEndpoints(std::vector<std::string>& names) {
         return false;
     }
     for (const auto& warning : report.warnings) {
-        LOG(WARNING) << "NPU URMA probe: " << warning;
+        VLOG(1) << "NPU URMA probe: " << warning;
     }
 
     for (const auto& endpoint : endpoints) {
@@ -404,7 +404,11 @@ int initiator() {
                   << "us, block size " << block_size / 1024 << "KB, total size "
                   << FLAGS_batch_size * block_size / 1024 << "KB , throughput "
                   << calculateRate(FLAGS_batch_size * block_size, duration);
+        LOG(INFO) << "NPU URMA perf cleanup stage=free_batch phase=begin "
+                  << "batch_id=" << batch_id;
         status = engine->freeBatch(batch_id);
+        LOG(INFO) << "NPU URMA perf cleanup stage=free_batch phase=end "
+                  << "batch_id=" << batch_id << " status=" << status.ToString();
         if (!status.ok()) {
             LOG(ERROR) << "freeBatch failed: " << status.ToString();
             return -1;
@@ -412,15 +416,39 @@ int initiator() {
     }
 
     // Normal completion unregisters buffers before releasing their ACL memory.
-    (void)engine->unregisterLocalMemory(tmp_devAddr, FLAGS_block_size);
+    LOG(INFO) << "NPU URMA perf cleanup stage=unregister_local_memory "
+              << "phase=begin buffer=warmup address=" << tmp_devAddr
+              << " size=" << FLAGS_block_size;
+    status = engine->unregisterLocalMemory(tmp_devAddr, FLAGS_block_size);
+    LOG(INFO) << "NPU URMA perf cleanup stage=unregister_local_memory "
+              << "phase=end buffer=warmup status=" << status.ToString();
     for (uint32_t i = 0; i < FLAGS_block_iteration; i++) {
         const uint64_t block_size = FLAGS_block_size * (1ull << i);
-        (void)engine->unregisterLocalMemory(g_addr[i],
-                                            FLAGS_batch_size * block_size * 2);
+        const size_t buffer_size = FLAGS_batch_size * block_size * 2;
+        LOG(INFO) << "NPU URMA perf cleanup stage=unregister_local_memory "
+                  << "phase=begin iteration=" << i << " address=" << g_addr[i]
+                  << " size=" << buffer_size;
+        status = engine->unregisterLocalMemory(g_addr[i], buffer_size);
+        LOG(INFO) << "NPU URMA perf cleanup stage=unregister_local_memory "
+                  << "phase=end iteration=" << i
+                  << " status=" << status.ToString();
     }
+    LOG(INFO) << "NPU URMA perf cleanup stage=engine_reset phase=begin";
     engine.reset();
-    (void)aclrtFree(tmp_devAddr);
-    for (void* address : g_addr) (void)aclrtFree(address);
+    LOG(INFO) << "NPU URMA perf cleanup stage=engine_reset phase=end";
+    LOG(INFO) << "NPU URMA perf cleanup stage=aclrt_free phase=begin "
+              << "buffer=warmup address=" << tmp_devAddr;
+    ret = aclrtFree(tmp_devAddr);
+    LOG(INFO) << "NPU URMA perf cleanup stage=aclrt_free phase=end "
+              << "buffer=warmup ret=" << ret;
+    for (size_t i = 0; i < g_addr.size(); ++i) {
+        LOG(INFO) << "NPU URMA perf cleanup stage=aclrt_free phase=begin "
+                  << "iteration=" << i << " address=" << g_addr[i];
+        ret = aclrtFree(g_addr[i]);
+        LOG(INFO) << "NPU URMA perf cleanup stage=aclrt_free phase=end "
+                  << "iteration=" << i << " ret=" << ret;
+    }
+    LOG(INFO) << "NPU URMA perf cleanup phase=complete";
     return 0;
 }
 

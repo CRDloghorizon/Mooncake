@@ -368,7 +368,11 @@ struct NpuUrmaTransport::Impl {
             callback_installed = false;
         }
         if (workers) {
+            LOG(INFO) << "NPU URMA transport cleanup stage=workers_stop "
+                      << "phase=begin";
             auto status = workers->stop();
+            LOG(INFO) << "NPU URMA transport cleanup stage=workers_stop "
+                      << "phase=end status=" << status.ToString();
             if (!status.ok()) return status;
             workers.reset();
         }
@@ -376,26 +380,45 @@ struct NpuUrmaTransport::Impl {
             std::lock_guard<std::mutex> lock(passive_mutex);
             for (auto& entry : passive_endpoints) {
                 if (!entry.second) continue;
+                LOG(INFO) << "NPU URMA transport cleanup "
+                          << "stage=passive_endpoint phase=begin peer="
+                          << entry.first;
                 (void)entry.second->retire();
                 std::vector<npu_urma::Completed> drained;
                 auto status = entry.second->quiesce(drained);
+                LOG(INFO) << "NPU URMA transport cleanup "
+                          << "stage=passive_endpoint phase=end peer="
+                          << entry.first << " status=" << status.ToString();
                 if (!status.ok()) return status;
             }
             passive_endpoints.clear();
         }
         if (endpoints) {
+            LOG(INFO) << "NPU URMA transport cleanup stage=endpoint_store_clear "
+                      << "phase=begin";
             auto status = endpoints->clear();
+            LOG(INFO) << "NPU URMA transport cleanup stage=endpoint_store_clear "
+                      << "phase=end status=" << status.ToString();
             if (!status.ok()) return status;
             endpoints.reset();
         }
         if (buffers) {
+            LOG(INFO) << "NPU URMA transport cleanup stage=buffers_clear "
+                      << "phase=begin";
             auto status = buffers->clear();
+            LOG(INFO) << "NPU URMA transport cleanup stage=buffers_clear "
+                      << "phase=end status=" << status.ToString();
             if (!status.ok()) return status;
             buffers.reset();
         }
         for (auto it = contexts.rbegin(); it != contexts.rend(); ++it) {
             if (!*it) continue;
+            LOG(INFO) << "NPU URMA transport cleanup stage=context_shutdown "
+                      << "phase=begin topology_id=" << (*it)->topologyId();
             auto status = (*it)->shutdown();
+            LOG(INFO) << "NPU URMA transport cleanup stage=context_shutdown "
+                      << "phase=end topology_id=" << (*it)->topologyId()
+                      << " status=" << status.ToString();
             if (!status.ok()) return status;
         }
         contexts.clear();
@@ -403,7 +426,11 @@ struct NpuUrmaTransport::Impl {
         rails.reset();
         quota.reset();
         if (adapter_initialized) {
+            LOG(INFO) << "NPU URMA transport cleanup stage=adapter_shutdown "
+                      << "phase=begin";
             auto status = adapter->shutdown();
+            LOG(INFO) << "NPU URMA transport cleanup stage=adapter_shutdown "
+                      << "phase=end status=" << status.ToString();
             if (!status.ok()) return status;
             adapter_initialized = false;
         }
@@ -411,6 +438,7 @@ struct NpuUrmaTransport::Impl {
         local_topology.reset();
         conf.reset();
         shutting_down.store(false, std::memory_order_release);
+        LOG(INFO) << "NPU URMA transport cleanup phase=complete";
         return Status::OK();
     }
 
@@ -517,8 +545,8 @@ Status NpuUrmaTransport::install(std::string& local_segment_name,
         if (nic == nullptr || nic->type != Topology::NIC_NPU_URMA) continue;
         auto found = by_topology_name.find(nic->name);
         if (found == by_topology_name.end()) {
-            LOG(WARNING) << "NPU URMA topology entry " << nic->name
-                         << " has no discovered endpoint; skipping";
+            VLOG(1) << "NPU URMA topology entry " << nic->name
+                    << " has no discovered endpoint; skipping";
             continue;
         }
         auto context = std::make_shared<npu_urma::NpuUrmaContext>(
