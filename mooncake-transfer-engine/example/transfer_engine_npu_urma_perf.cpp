@@ -561,8 +561,13 @@ int main(int argc, char** argv) {
         LOG(ERROR) << "Unsupported mode: must be 'initiator' or 'target'";
         result = -1;
     }
-    // Match transfer_engine_ascend_direct_perf: CANN's runtime destructor
-    // releases its global state at process exit. Calling aclFinalize() here
-    // and then letting the runtime destructor run again corrupts the heap.
+    if (result == 0) {
+        // Exercise CANN teardown while every dependent library is still fully
+        // loaded instead of leaving it to the process-exit destructor chain.
+        LOG(INFO) << "Calling aclFinalize explicitly before main exit";
+        const aclError finalize_ret = aclFinalize();
+        LOG(INFO) << "aclFinalize returned: " << finalize_ret;
+        if (finalize_ret != ACL_ERROR_NONE) return finalize_ret;
+    }
     return result;
 }
