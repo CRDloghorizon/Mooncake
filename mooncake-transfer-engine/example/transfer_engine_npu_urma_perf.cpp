@@ -86,6 +86,18 @@ const std::unordered_map<std::string, uint64_t> RATE_UNIT_MP = {
 
 void handleSignal(int) { target_running = false; }
 
+[[noreturn]] void exitAfterFlush(int result) {
+    if (result == 0) {
+        LOG(INFO) << "All NPU URMA resources finalized cleanly, exiting process.";
+    } else {
+        LOG(ERROR) << "NPU URMA perf exiting with result=" << result;
+    }
+    google::FlushLogFiles(google::GLOG_INFO);
+    std::fflush(stdout);
+    std::fflush(stderr);
+    _exit(result);
+}
+
 std::string calculateRate(uint64_t data_bytes, uint64_t duration) {
     if (!RATE_UNIT_MP.count(FLAGS_report_unit)) {
         LOG(WARNING) << "Invalid flag: report_unit only support "
@@ -537,18 +549,18 @@ int main(int argc, char** argv) {
         FLAGS_slice_size == 0) {
         LOG(ERROR) << "Invalid metadata_server, batch_size, block_size, "
                       "block_iteration or slice_size";
-        return -1;
+        exitAfterFlush(-1);
     }
 
     aclError ret = aclInit(nullptr);
     if (ret != ACL_ERROR_NONE) {
         LOG(ERROR) << "Failed to initialize ACL";
-        return ret;
+        exitAfterFlush(ret);
     }
     ret = aclrtSetDevice(g_deviceLogicId);
     if (ret != ACL_ERROR_NONE) {
         LOG(ERROR) << "Failed to set device ACL";
-        return ret;
+        exitAfterFlush(ret);
     }
 
     int result = 0;
@@ -562,14 +574,5 @@ int main(int argc, char** argv) {
         LOG(ERROR) << "Unsupported mode: must be 'initiator' or 'target'";
         result = -1;
     }
-    if (result == 0) {
-        // The perf has explicitly released its resources. Skip third-party
-        // static destructors as a process-exit teardown validation.
-        LOG(INFO) << "All NPU URMA resources finalized cleanly, exiting process.";
-        google::FlushLogFiles(google::GLOG_INFO);
-        std::fflush(stdout);
-        std::fflush(stderr);
-        _exit(0);
-    }
-    return result;
+    exitAfterFlush(result);
 }
