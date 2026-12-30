@@ -521,8 +521,8 @@ int target() {
         g_addr.push_back(devAddr);
     }
 
-    LOG(INFO) << "Target ready: segment=" << engine->getSegmentName()
-              << ", location=" << target_location;
+    std::cout << "Target ready: segment=" << engine->getSegmentName()
+              << ", location=" << target_location << std::endl;
     while (target_running) sleep(1);
 
     (void)engine->unregisterLocalMemory(tmp_devAddr, FLAGS_block_size);
