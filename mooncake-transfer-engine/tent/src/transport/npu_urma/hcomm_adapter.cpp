@@ -258,9 +258,6 @@ class RealChannel final : public Channel {
         return Status::OK();
     }
     [[nodiscard]] AicpuLauncher& launcher() noexcept { return *launcher_; }
-    [[nodiscard]] AicpuLauncher* initializedLauncher() noexcept {
-        return launcher_.get();
-    }
     // Once the native channel is gone only the thread handle is left, so a
     // retry must free the thread without destroying the channel again.
     [[nodiscard]] bool destroyed() const noexcept { return destroyed_; }
@@ -875,17 +872,16 @@ class RealHcommAdapter final : public HcommAdapter {
                 "hcomm channel is not ready" LOC_MARK);
         }
         int32_t rc = 0;
-        if (real->thread() != 0 && real->initializedLauncher() != nullptr) {
-            auto status = real->initializedLauncher()->execute(
-                AicpuOperation::kDrain, real->thread(), real->handle(), 0, 0, 0,
-                rc);
+        if (real->thread() != 0) {
+            auto status = real->prepareLauncher();
             if (!status.ok()) return status;
-        } else if (real->thread() == 0) {
+            status = real->launcher().execute(AicpuOperation::kDrain,
+                                              real->thread(), real->handle(), 0,
+                                              0, 0, rc);
+            if (!status.ok()) return status;
+        } else {
             rc = HcommChannelDrainOnThread(real->thread(), real->handle());
         }
-        // A null launcher means this channel never issued a local AICPU
-        // operation. There is no local work to drain, and teardown must not
-        // initialize a launcher just to discover that the channel is idle.
         if (rc != kHcommOk) {
             // No drain guarantee: tokens stay queued and buffers must not be
             // released.
@@ -909,16 +905,16 @@ class RealHcommAdapter final : public HcommAdapter {
                 "hcomm channel is not ready" LOC_MARK);
         }
         int32_t rc = 0;
-        if (real->thread() != 0 && real->initializedLauncher() != nullptr) {
-            auto status = real->initializedLauncher()->execute(
-                AicpuOperation::kFence, real->thread(), real->handle(), 0, 0, 0,
-                rc);
+        if (real->thread() != 0) {
+            auto status = real->prepareLauncher();
             if (!status.ok()) return status;
-        } else if (real->thread() == 0) {
+            status = real->launcher().execute(AicpuOperation::kFence,
+                                              real->thread(), real->handle(), 0,
+                                              0, 0, rc);
+            if (!status.ok()) return status;
+        } else {
             rc = HcommChannelFenceOnThread(real->thread(), real->handle());
         }
-        // An uninitialized launcher proves no local AICPU work was posted on
-        // this channel, so there is nothing local to fence during teardown.
         if (rc != kHcommOk) return mapError("HcommChannelFenceOnThread", rc);
         return Status::OK();
     }

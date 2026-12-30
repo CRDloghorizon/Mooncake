@@ -128,14 +128,11 @@ struct AicpuKernel {
 
     ~AicpuKernel() {
         if (binary == nullptr) return;
-        // Treat CANN binary management as process-wide state. Serialize unload
-        // with every load/GetFunction call, even when another device is involved.
-        std::lock_guard<std::mutex> native_lock(g_native_kernel_mutex);
-        if (user_dev_id >= 0) (void)aclrtSetDevice(user_dev_id);
-        ContextGuard guard(context);
-        const int32_t rc = aclrtBinaryUnLoad(binary);
-        LOG(INFO) << "NPU URMA AICPU kernel binary unloaded: device="
-                  << user_dev_id << " json=" << json_path << " ret=" << rc;
+        // Teardown validation: leave the CPU_KERNEL_MODE binary to CANN's
+        // process-exit cleanup instead of explicitly unloading it here.
+        LOG(INFO) << "NPU URMA AICPU kernel binary explicit unload skipped: "
+                  << "device=" << user_dev_id << " json=" << json_path;
+        binary = nullptr;
     }
 
     const int32_t user_dev_id;
