@@ -31,6 +31,8 @@ namespace {
 std::atomic<uint64_t> g_read_requests{0};
 std::atomic<uint64_t> g_write_requests{0};
 std::atomic<uint64_t> g_bytes{0};
+std::atomic<uint64_t> g_post_calls{0};
+std::atomic<uint64_t> g_max_post_batch{0};
 std::atomic<uint64_t> g_poll_calls{0};
 std::atomic<uint64_t> g_fence_calls{0};
 std::atomic<uint64_t> g_next_channel_id{1};
@@ -226,6 +228,13 @@ class LoopbackHcommAdapter final : public HcommAdapter {
             return Status::TooManyRequests("injected post failure" LOC_MARK);
         }
 
+        g_post_calls.fetch_add(1, std::memory_order_relaxed);
+        uint64_t expected = g_max_post_batch.load(std::memory_order_relaxed);
+        while (expected < xfers.size() &&
+               !g_max_post_batch.compare_exchange_weak(
+                   expected, xfers.size(), std::memory_order_relaxed)) {
+        }
+
         std::lock_guard<std::mutex> lock(loopback->mutex());
         for (const auto& xfer : xfers) {
             if (xfer.op == Op::kWrite) {
@@ -293,6 +302,8 @@ LoopbackStats loopbackStats() {
     stats.read_requests = g_read_requests.load(std::memory_order_relaxed);
     stats.write_requests = g_write_requests.load(std::memory_order_relaxed);
     stats.bytes = g_bytes.load(std::memory_order_relaxed);
+    stats.post_calls = g_post_calls.load(std::memory_order_relaxed);
+    stats.max_post_batch = g_max_post_batch.load(std::memory_order_relaxed);
     stats.poll_calls = g_poll_calls.load(std::memory_order_relaxed);
     stats.fence_calls = g_fence_calls.load(std::memory_order_relaxed);
     return stats;
@@ -302,6 +313,8 @@ void resetLoopbackStats() {
     g_read_requests.store(0, std::memory_order_relaxed);
     g_write_requests.store(0, std::memory_order_relaxed);
     g_bytes.store(0, std::memory_order_relaxed);
+    g_post_calls.store(0, std::memory_order_relaxed);
+    g_max_post_batch.store(0, std::memory_order_relaxed);
     g_poll_calls.store(0, std::memory_order_relaxed);
     g_fence_calls.store(0, std::memory_order_relaxed);
 }

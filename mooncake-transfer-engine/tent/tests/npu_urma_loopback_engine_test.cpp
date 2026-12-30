@@ -52,7 +52,7 @@ std::shared_ptr<Config> makeNpuUrmaOnlyConfig() {
     config->set("transports/ascend_direct/enable", false);
     config->set("transports/npu_urma/enable", true);
     config->set("transports/npu_urma/worker_count", 2);
-    config->set("transports/npu_urma/channel_per_endpoint", 2);
+    config->set("transports/npu_urma/channel_per_endpoint", 8);
     config->set("transports/npu_urma/max_endpoints", 64);
     // Small slices so one request is split across many transfers.
     config->set("transports/npu_urma/slice_size", 64 * 1024);
@@ -251,6 +251,31 @@ TEST_F(NpuUrmaLoopbackEngineTest, UnhintedBatchUsesNpuUrma) {
         }
     }
     EXPECT_GT(npu_urma::mock::loopbackStats().write_requests, 0u);
+}
+
+TEST_F(NpuUrmaLoopbackEngineTest, RequestsSharePostBatchPerWorkerChannel) {
+    constexpr size_t kRequestCount = 8;
+    constexpr size_t kRequestLength = 16 * 1024;
+    std::vector<Request> requests;
+    for (size_t i = 0; i < kRequestCount; ++i) {
+        const size_t offset = i * kRequestLength;
+        for (size_t j = 0; j < kRequestLength; ++j) {
+            client_buffer_[offset + j] = pattern(offset + j, 4);
+        }
+        requests.push_back(
+            makeRequest(Request::WRITE, offset, kRequestLength, NPU_URMA));
+    }
+
+    ASSERT_EQ(run(requests), 1);
+    const auto stats = npu_urma::mock::loopbackStats();
+    EXPECT_EQ(stats.write_requests, kRequestCount);
+    EXPECT_EQ(stats.bytes, kRequestCount * kRequestLength);
+    EXPECT_LE(stats.post_calls, 2u);
+    EXPECT_GE(stats.max_post_batch, kRequestCount / 2);
+
+    for (size_t i = 0; i < kRequestCount * kRequestLength; ++i) {
+        ASSERT_EQ(server_buffer_[i], pattern(i, 4)) << "offset " << i;
+    }
 }
 
 TEST_F(NpuUrmaLoopbackEngineTest, OutOfRangeTargetFails) {

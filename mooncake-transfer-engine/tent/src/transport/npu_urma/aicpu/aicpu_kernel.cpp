@@ -42,36 +42,59 @@ uint32_t finish(AicpuParams* param, int32_t rc) {
 
 }  // namespace mooncake::tent::npu_urma
 
+using mooncake::tent::npu_urma::AicpuBatchParams;
+using mooncake::tent::npu_urma::AicpuBatchResult;
 using mooncake::tent::npu_urma::AicpuParams;
+using mooncake::tent::npu_urma::AicpuXferParams;
 
-extern "C" uint32_t TentNpuUrmaAicpuWrite(AicpuParams* param) {
-    if (param == nullptr) return 1;
-    const int32_t rc = HcommWriteOnThread == nullptr
-                           ? mooncake::tent::npu_urma::kNotSupport
-                           : HcommWriteOnThread(
-                                 static_cast<ThreadHandle>(param->thread),
-                                 static_cast<ChannelHandle>(param->channel),
-                                 reinterpret_cast<void*>(
-                                     static_cast<uintptr_t>(param->dst)),
-                                 reinterpret_cast<const void*>(
-                                     static_cast<uintptr_t>(param->src)),
-                                 param->len);
-    return mooncake::tent::npu_urma::finish(param, rc);
-}
+extern "C" uint32_t TentNpuUrmaAicpuPost(AicpuBatchParams* param,
+                                         AicpuXferParams* xfers) {
+    using namespace mooncake::tent::npu_urma;
+    if (param == nullptr || param->status_addr == 0) return 1;
+    auto* result = reinterpret_cast<AicpuBatchResult*>(
+        static_cast<uintptr_t>(param->status_addr));
+    result->native_rc = 0;
+    result->posted = 0;
+    if (param->count != 0 && xfers == nullptr) {
+        result->native_rc = 1;
+        return 0;
+    }
 
-extern "C" uint32_t TentNpuUrmaAicpuRead(AicpuParams* param) {
-    if (param == nullptr) return 1;
-    const int32_t rc = HcommReadOnThread == nullptr
-                           ? mooncake::tent::npu_urma::kNotSupport
-                           : HcommReadOnThread(
-                                 static_cast<ThreadHandle>(param->thread),
-                                 static_cast<ChannelHandle>(param->channel),
-                                 reinterpret_cast<void*>(
-                                     static_cast<uintptr_t>(param->dst)),
-                                 reinterpret_cast<const void*>(
-                                     static_cast<uintptr_t>(param->src)),
-                                 param->len);
-    return mooncake::tent::npu_urma::finish(param, rc);
+    int32_t rc = 0;
+    uint32_t posted = 0;
+    for (uint32_t i = 0; i < param->count; ++i) {
+        const auto& xfer = xfers[i];
+        if (xfer.operation == kAicpuOperationWrite) {
+            rc = HcommWriteOnThread == nullptr
+                     ? kNotSupport
+                     : HcommWriteOnThread(
+                           static_cast<ThreadHandle>(param->thread),
+                           static_cast<ChannelHandle>(param->channel),
+                           reinterpret_cast<void*>(
+                               static_cast<uintptr_t>(xfer.dst)),
+                           reinterpret_cast<const void*>(
+                               static_cast<uintptr_t>(xfer.src)),
+                           xfer.len);
+        } else if (xfer.operation == kAicpuOperationRead) {
+            rc = HcommReadOnThread == nullptr
+                     ? kNotSupport
+                     : HcommReadOnThread(
+                           static_cast<ThreadHandle>(param->thread),
+                           static_cast<ChannelHandle>(param->channel),
+                           reinterpret_cast<void*>(
+                               static_cast<uintptr_t>(xfer.dst)),
+                           reinterpret_cast<const void*>(
+                               static_cast<uintptr_t>(xfer.src)),
+                           xfer.len);
+        } else {
+            rc = 1;
+        }
+        if (rc != 0) break;
+        ++posted;
+    }
+    result->native_rc = rc;
+    result->posted = posted;
+    return 0;
 }
 
 extern "C" uint32_t TentNpuUrmaAicpuDrain(AicpuParams* param) {

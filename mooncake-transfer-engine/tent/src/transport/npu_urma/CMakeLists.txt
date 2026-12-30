@@ -31,18 +31,11 @@ if(USE_NPU_URMA)
     set(_TENT_NPU_URMA_AICPU_JSON
         "${CMAKE_CURRENT_BINARY_DIR}/tent_npu_urma_aicpu_kernel.json")
     file(WRITE "${_TENT_NPU_URMA_AICPU_JSON}" [=[{
-  "TentNpuUrmaAicpuWrite": {
+  "TentNpuUrmaAicpuPost": {
     "opInfo": {
       "opKernelLib": "AICPUKernel",
       "kernelSo": "libtent_npu_urma_aicpu_kernel.so",
-      "functionName": "TentNpuUrmaAicpuWrite"
-    }
-  },
-  "TentNpuUrmaAicpuRead": {
-    "opInfo": {
-      "opKernelLib": "AICPUKernel",
-      "kernelSo": "libtent_npu_urma_aicpu_kernel.so",
-      "functionName": "TentNpuUrmaAicpuRead"
+      "functionName": "TentNpuUrmaAicpuPost"
     }
   },
   "TentNpuUrmaAicpuDrain": {

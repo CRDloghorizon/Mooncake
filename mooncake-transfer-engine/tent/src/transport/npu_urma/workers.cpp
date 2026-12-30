@@ -280,11 +280,15 @@ void NpuUrmaWorkers::workerLoop(size_t worker_index) {
             // #endregion
         }
 
+        std::vector<PendingSlice> pending;
         for (uint32_t i = 0; i < params_.drain_batch; ++i) {
-            PendingSlice pending;
-            if (!popPending(pending)) break;
+            PendingSlice entry;
+            if (!popPending(entry)) break;
             did_work = true;
-            processPending(state, worker_index, pending);
+            pending.push_back(std::move(entry));
+        }
+        if (!pending.empty()) {
+            processPendingBatch(state, worker_index, pending);
         }
 
         const uint64_t now = steadyNowNs();
@@ -445,8 +449,26 @@ Status NpuUrmaWorkers::chooseAndResolveEndpoint(
     return Status::DeviceNotFound("no usable NPU URMA path" LOC_MARK);
 }
 
-void NpuUrmaWorkers::processPending(WorkerState& state, size_t worker_index,
-                                    const PendingSlice& pending) {
+void NpuUrmaWorkers::processPendingBatch(
+    WorkerState& state, size_t worker_index,
+    const std::vector<PendingSlice>& pending) {
+    std::vector<std::shared_ptr<Inflight>> batch;
+    batch.reserve(pending.size());
+    for (const auto& entry : pending) {
+        std::shared_ptr<Inflight> prepared;
+        if (!preparePending(worker_index, entry, prepared)) continue;
+        if (!batch.empty() &&
+            batch.back()->channel.get() != prepared->channel.get()) {
+            postPendingBatch(state, batch);
+        }
+        batch.push_back(std::move(prepared));
+    }
+    postPendingBatch(state, batch);
+}
+
+bool NpuUrmaWorkers::preparePending(size_t worker_index,
+                                    const PendingSlice& pending,
+                                    std::shared_ptr<Inflight>& prepared) {
     Route route;
     auto status = buildRoute(pending, route);
     if (!status.ok()) {
@@ -460,7 +482,7 @@ void NpuUrmaWorkers::processPending(WorkerState& state, size_t worker_index,
         failUnposted(pending, status.IsAddressNotRegistered() ? INVALID
                                                                : FAILED,
                      false);
-        return;
+        return false;
     }
 
     std::shared_ptr<NpuUrmaEndpoint> endpoint;
@@ -477,7 +499,7 @@ void NpuUrmaWorkers::processPending(WorkerState& state, size_t worker_index,
                    << pending.target_id << " data.status=" << status.ToString();
         // #endregion
         failUnposted(pending, FAILED, status.IsTooManyRequests());
-        return;
+        return false;
     }
 
     const auto& spec = pending.slice->spec();
@@ -499,7 +521,7 @@ void NpuUrmaWorkers::processPending(WorkerState& state, size_t worker_index,
         failUnposted(pending, status.IsAddressNotRegistered() ? INVALID
                                                                : FAILED,
                      false);
-        return;
+        return false;
     }
 
     std::optional<QuotaReservation> reservation;
@@ -507,104 +529,145 @@ void NpuUrmaWorkers::processPending(WorkerState& state, size_t worker_index,
         reservation = quota_->tryAcquire(path, spec.length, 1);
         if (!reservation.has_value()) {
             deferPending(pending);
-            return;
+            return false;
         }
     }
 
     if (!endpoint->tryAcquireOutstanding(spec.length)) {
         if (reservation.has_value()) quota_->release(*reservation);
         deferPending(pending);
-        return;
+        return false;
     }
 
     auto attempt = pending.slice->beginAttempt(path);
     if (!attempt.has_value()) {
         endpoint->releaseOutstanding(spec.length);
         if (reservation.has_value()) quota_->release(*reservation);
-        return;
+        return false;
     }
     auto completion = pending.slice->completionToken(*attempt);
     if (!completion.has_value()) {
         endpoint->releaseOutstanding(spec.length);
         if (reservation.has_value()) quota_->release(*reservation);
-        return;
+        return false;
     }
 
-    Xfer xfer;
-    xfer.op = pending.opcode == Request::WRITE ? Op::kWrite : Op::kRead;
-    xfer.local_addr = local_address;
-    xfer.remote_addr = spec.remote_address;
-    xfer.length = spec.length;
-    xfer.token = nextCompletionToken();
+    prepared = std::make_shared<Inflight>();
+    prepared->completion_token = std::move(*completion);
+    prepared->pending = pending;
+    prepared->attempt = *attempt;
+    prepared->path = path;
+    prepared->endpoint = std::move(endpoint);
+    prepared->channel = std::move(channel);
+    prepared->local_context = std::move(local_mem.context);
+    prepared->quota = std::move(reservation);
+    prepared->token = nextCompletionToken();
+    prepared->bytes = spec.length;
+    return true;
+}
+
+void NpuUrmaWorkers::postPendingBatch(
+    WorkerState& state, std::vector<std::shared_ptr<Inflight>>& batch) {
+    if (batch.empty()) return;
+
+    ChannelPtr channel = batch.front()->channel;
+    std::vector<Xfer> xfers;
+    xfers.reserve(batch.size());
+    for (const auto& inflight : batch) {
+        const auto& pending = inflight->pending;
+        const auto& spec = pending.slice->spec();
+        Xfer xfer;
+        xfer.op = pending.opcode == Request::WRITE ? Op::kWrite : Op::kRead;
+        xfer.local_addr = reinterpret_cast<uint64_t>(spec.local_address);
+        xfer.remote_addr = spec.remote_address;
+        xfer.length = spec.length;
+        xfer.token = inflight->token;
+        xfers.push_back(xfer);
+    }
 
     size_t posted = 0;
     // #region debug-point B
     LOG(INFO) << "[DEBUG] sessionId=npu-urma-write-failure "
               << "runId=pre-fix hypothesisId=B "
-              << "location=workers.cpp:post_entry msg=post_enter data.token="
-              << xfer.token << " data.length=" << xfer.length
-              << " data.local_address=" << xfer.local_addr
-              << " data.remote_address=" << xfer.remote_addr;
+              << "location=workers.cpp:post_entry msg=post_enter "
+              << "data.batch_size=" << xfers.size()
+              << " data.first_token=" << xfers.front().token;
     // #endregion
-    status = adapter_->post(channel, {xfer}, posted);
+    Status status = adapter_->post(channel, xfers, posted);
+    if (status.ok() && posted != batch.size()) {
+        status = Status::InternalError(
+            "NPU URMA adapter accepted an incomplete batch without an error"
+            LOC_MARK);
+    }
     // #region debug-point B
     LOG(INFO) << "[DEBUG] sessionId=npu-urma-write-failure "
               << "runId=pre-fix hypothesisId=B "
-              << "location=workers.cpp:post_result msg=post_return data.token="
-              << xfer.token << " data.posted=" << posted
+              << "location=workers.cpp:post_result msg=post_return "
+              << "data.batch_size=" << xfers.size()
+              << " data.posted=" << posted
               << " data.status=" << status.ToString();
     // #endregion
-    if (!status.ok() || posted != 1) {
+    if (!status.ok()) {
         // #region debug-point B
         LOG_EVERY_N(ERROR, 100)
             << "[DEBUG] sessionId=npu-urma-write-failure "
             << "runId=pre-fix hypothesisId=B "
-            << "location=workers.cpp:post_failed msg=post_failed data.token="
-            << xfer.token << " data.length=" << xfer.length
-            << " data.posted=" << posted
+            << "location=workers.cpp:post_failed msg=post_failed "
+            << "data.batch_size=" << xfers.size() << " data.posted=" << posted
             << " data.status=" << status.ToString();
         // #endregion
-        endpoint->releaseOutstanding(spec.length);
-        if (reservation.has_value()) quota_->release(*reservation);
-        if (rails_ != nullptr) rails_->recordError(path);
-        const bool retryable = status.IsTooManyRequests();
-        auto resolution = completion->resolve(FAILED, 0, retryable);
-        if (resolution == NpuUrmaAttemptResolution::kRetryScheduled) {
-            enqueueRetry(pending);
-        }
-        return;
     }
 
+    const bool retryable = status.IsTooManyRequests();
     const uint64_t now = steadyNowNs();
-    (void)completion->markPosted(now);
+    for (size_t i = 0; i < batch.size(); ++i) {
+        auto& inflight = batch[i];
+        if (i < posted) {
+            (void)inflight->completion_token.markPosted(now);
+            inflight->posted_ns = now;
+            inflight->deadline_ns =
+                now + static_cast<uint64_t>(params_.slice_timeout_ms) *
+                          1'000'000ULL;
 
-    auto inflight = std::make_shared<Inflight>();
-    inflight->completion_token = std::move(*completion);
-    inflight->pending = pending;
-    inflight->attempt = *attempt;
-    inflight->path = path;
-    inflight->endpoint = endpoint;
-    inflight->channel = channel;
-    inflight->quota = std::move(reservation);
-    inflight->token = xfer.token;
-    inflight->bytes = spec.length;
-    inflight->posted_ns = now;
-    inflight->deadline_ns =
-        now + static_cast<uint64_t>(params_.slice_timeout_ms) * 1'000'000ULL;
+            state.inflight.emplace(inflight->token, inflight);
+            state.completion.addChannel(inflight->channel);
+            state.completion.addOutstanding(inflight->channel, 1);
+            if (std::find(state.touched_endpoints.begin(),
+                          state.touched_endpoints.end(),
+                          inflight->endpoint) ==
+                state.touched_endpoints.end()) {
+                state.touched_endpoints.push_back(inflight->endpoint);
+            }
+            if (inflight->local_context) {
+                inflight->local_context->addInflight(inflight->bytes);
+            }
+            inflight_count_.fetch_add(1, std::memory_order_relaxed);
+            if (rails_ != nullptr) {
+                (void)rails_->recordEndpointRebuild(inflight->path);
+            }
+            continue;
+        }
 
-    state.inflight.emplace(xfer.token, inflight);
-    state.completion.addChannel(channel);
-    state.completion.addOutstanding(channel, 1);
-    if (std::find(state.touched_endpoints.begin(),
-                  state.touched_endpoints.end(),
-                  endpoint) == state.touched_endpoints.end()) {
-        state.touched_endpoints.push_back(endpoint);
+        releaseUnposted(inflight);
+        if (rails_ != nullptr) rails_->recordError(inflight->path);
+        auto resolution =
+            inflight->completion_token.resolve(FAILED, 0, retryable);
+        if (resolution == NpuUrmaAttemptResolution::kRetryScheduled) {
+            enqueueRetry(inflight->pending);
+        }
     }
-    if (local_mem.context) local_mem.context->addInflight(spec.length);
-    inflight_count_.fetch_add(1, std::memory_order_relaxed);
+    batch.clear();
+}
 
-    if (rails_ != nullptr) {
-        (void)rails_->recordEndpointRebuild(path);
+void NpuUrmaWorkers::releaseUnposted(
+    const std::shared_ptr<Inflight>& inflight) {
+    if (!inflight) return;
+    if (inflight->endpoint) {
+        inflight->endpoint->releaseOutstanding(inflight->bytes);
+    }
+    if (inflight->quota.has_value() && quota_ != nullptr) {
+        quota_->release(*inflight->quota);
+        inflight->quota.reset();
     }
 }
 

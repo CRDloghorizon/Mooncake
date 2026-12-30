@@ -45,7 +45,8 @@ struct NpuUrmaParams {
     uint32_t slice_timeout_ms{5000};
     uint32_t endpoint_cooldown_ms{1000};
     uint32_t handshake_timeout_ms{10000};
-    // Transfers accumulated on one channel before the worker drains it.
+    // Maximum slices popped per worker iteration. Consecutive slices on one
+    // channel share an AICPU launch before the worker drains it.
     uint32_t drain_batch{16};
 
     // channelName prefix; the pair-sorted endpoint paths are appended so both

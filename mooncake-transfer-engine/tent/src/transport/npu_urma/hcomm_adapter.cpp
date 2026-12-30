@@ -795,6 +795,7 @@ class RealHcommAdapter final : public HcommAdapter {
             return Status::InvalidArgument(
                 "hcomm channel is not ready" LOC_MARK);
         }
+        if (xfers.empty()) return Status::OK();
         // Validate before crossing the native boundary so a malformed batch
         // never leaves a partially posted prefix behind.
         for (const auto& xfer : xfers) {
@@ -806,29 +807,40 @@ class RealHcommAdapter final : public HcommAdapter {
         }
 
         // AICPU OnThread operations execute only inside the launched kernel.
-        // Synchronize and read the submission result before accepting a token;
+        // Synchronize and read the submission result before accepting tokens;
         // never hold the token lock across a launch or stream wait.
         if (real->thread() != 0) {
             auto status = real->prepareLauncher();
             if (!status.ok()) return status;
+            std::vector<AicpuXferParams> aicpu_xfers;
+            aicpu_xfers.reserve(xfers.size());
             for (const auto& xfer : xfers) {
-                int32_t rc = 0;
-                const AicpuOperation operation = xfer.op == Op::kWrite
-                                                     ? AicpuOperation::kWrite
-                                                     : AicpuOperation::kRead;
-                status = real->launcher().execute(
-                    operation, real->thread(), real->handle(), xfer.local_addr,
-                    xfer.remote_addr, xfer.length, rc);
-                if (!status.ok()) return status;
-                if (rc != kHcommOk) {
-                    return mapError("AICPU HcommWriteOnThread/HcommReadOnThread",
-                                    rc);
+                AicpuXferParams aicpu{};
+                aicpu.len = xfer.length;
+                if (xfer.op == Op::kWrite) {
+                    aicpu.operation = kAicpuOperationWrite;
+                    aicpu.dst = xfer.remote_addr;
+                    aicpu.src = xfer.local_addr;
+                } else {
+                    aicpu.operation = kAicpuOperationRead;
+                    aicpu.dst = xfer.local_addr;
+                    aicpu.src = xfer.remote_addr;
                 }
-                {
-                    std::lock_guard<std::mutex> lock(real->mutex());
-                    real->tokens().push_back(xfer.token);
+                aicpu_xfers.push_back(aicpu);
+            }
+            int32_t rc = 0;
+            status = real->launcher().executeBatch(real->thread(), real->handle(),
+                                                   aicpu_xfers, posted, rc);
+            if (!status.ok()) return status;
+            {
+                std::lock_guard<std::mutex> lock(real->mutex());
+                for (size_t i = 0; i < posted; ++i) {
+                    real->tokens().push_back(xfers[i].token);
                 }
-                ++posted;
+            }
+            if (rc != kHcommOk) {
+                return mapError("AICPU HcommWriteOnThread/HcommReadOnThread",
+                                rc);
             }
             return Status::OK();
         }
@@ -876,8 +888,7 @@ class RealHcommAdapter final : public HcommAdapter {
             auto status = real->prepareLauncher();
             if (!status.ok()) return status;
             status = real->launcher().execute(AicpuOperation::kDrain,
-                                              real->thread(), real->handle(), 0,
-                                              0, 0, rc);
+                                              real->thread(), real->handle(), rc);
             if (!status.ok()) return status;
         } else {
             rc = HcommChannelDrainOnThread(real->thread(), real->handle());
@@ -909,8 +920,7 @@ class RealHcommAdapter final : public HcommAdapter {
             auto status = real->prepareLauncher();
             if (!status.ok()) return status;
             status = real->launcher().execute(AicpuOperation::kFence,
-                                              real->thread(), real->handle(), 0,
-                                              0, 0, rc);
+                                              real->thread(), real->handle(), rc);
             if (!status.ok()) return status;
         } else {
             rc = HcommChannelFenceOnThread(real->thread(), real->handle());

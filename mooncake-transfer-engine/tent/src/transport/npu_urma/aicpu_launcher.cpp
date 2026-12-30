@@ -21,6 +21,7 @@
 
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -142,8 +143,7 @@ struct AicpuKernel {
     bool attempted{false};
     Status status{Status::OK()};
     aclrtBinHandle binary{nullptr};
-    aclrtFuncHandle write{nullptr};
-    aclrtFuncHandle read{nullptr};
+    aclrtFuncHandle post{nullptr};
     aclrtFuncHandle drain{nullptr};
     aclrtFuncHandle fence{nullptr};
 };
@@ -188,10 +188,8 @@ Status loadAicpuKernel(AicpuKernel& kernel) {
     rc = aclrtBinaryLoadFromFile(kernel.json_path.c_str(), &options,
                                  &kernel.binary);
     if (rc != ACL_SUCCESS) return aclError("aclrtBinaryLoadFromFile", rc);
-    if ((rc = aclrtBinaryGetFunction(kernel.binary, "TentNpuUrmaAicpuWrite",
-                                     &kernel.write)) != ACL_SUCCESS ||
-        (rc = aclrtBinaryGetFunction(kernel.binary, "TentNpuUrmaAicpuRead",
-                                     &kernel.read)) != ACL_SUCCESS ||
+    if ((rc = aclrtBinaryGetFunction(kernel.binary, "TentNpuUrmaAicpuPost",
+                                     &kernel.post)) != ACL_SUCCESS ||
         (rc = aclrtBinaryGetFunction(kernel.binary, "TentNpuUrmaAicpuDrain",
                                      &kernel.drain)) != ACL_SUCCESS ||
         (rc = aclrtBinaryGetFunction(kernel.binary, "TentNpuUrmaAicpuFence",
@@ -272,7 +270,7 @@ Status AicpuLauncher::initialize(int32_t user_dev_id,
         shutdown();
         return status;
     }
-    if ((rc = aclrtMalloc(&status_, sizeof(int32_t),
+    if ((rc = aclrtMalloc(&status_, sizeof(AicpuBatchResult),
                           ACL_MEM_MALLOC_NORMAL_ONLY)) != ACL_SUCCESS) {
         const Status status = aclError("aclrtMalloc(AICPU status)", rc);
         shutdown();
@@ -299,30 +297,101 @@ Status AicpuLauncher::initialize(int32_t user_dev_id,
 aclrtFuncHandle AicpuLauncher::function(AicpuOperation operation) const noexcept {
     if (!kernel_) return nullptr;
     switch (operation) {
-        case AicpuOperation::kWrite:
-            return kernel_->write;
-        case AicpuOperation::kRead:
-            return kernel_->read;
         case AicpuOperation::kDrain:
             return kernel_->drain;
         case AicpuOperation::kFence:
             return kernel_->fence;
+        default:
+            return nullptr;
     }
-    return nullptr;
 }
 
 Status AicpuLauncher::execute(AicpuOperation operation, uint64_t thread,
-                              uint64_t channel, uint64_t local_addr,
-                              uint64_t remote_addr, uint64_t length,
-                              int32_t& native_rc) {
+                              uint64_t channel, int32_t& native_rc) {
     native_rc = -1;
-    if (!initialized_) {
-        return Status::InternalError(
-            "AICPU launcher is not initialized" LOC_MARK);
+    if (operation != AicpuOperation::kDrain &&
+        operation != AicpuOperation::kFence) {
+        return Status::InvalidArgument(
+            "AICPU control execute only supports drain or fence" LOC_MARK);
     }
     const aclrtFuncHandle func = function(operation);
     if (func == nullptr) {
         return Status::InternalError("missing AICPU kernel function" LOC_MARK);
+    }
+    AicpuParams param{};
+    param.thread = thread;
+    param.channel = channel;
+    param.status_addr = reinterpret_cast<uint64_t>(status_);
+    Status status = launch(func, {{&param, sizeof(param)}}, &native_rc,
+                           sizeof(native_rc));
+    if (!status.ok()) return status;
+    if (native_rc == -1) {
+        return Status::InternalError(
+            "AICPU kernel did not publish an hcomm result" LOC_MARK);
+    }
+    return Status::OK();
+}
+
+Status AicpuLauncher::executeBatch(uint64_t thread, uint64_t channel,
+                                   const std::vector<AicpuXferParams>& xfers,
+                                   size_t& posted, int32_t& native_rc) {
+    posted = 0;
+    native_rc = -1;
+    if (xfers.empty()) {
+        return Status::InvalidArgument("AICPU post batch is empty" LOC_MARK);
+    }
+    if (xfers.size() > std::numeric_limits<uint32_t>::max()) {
+        return Status::InvalidArgument("AICPU post batch is too large" LOC_MARK);
+    }
+    if (!kernel_ || kernel_->post == nullptr) {
+        return Status::InternalError("missing AICPU post function" LOC_MARK);
+    }
+    for (const auto& xfer : xfers) {
+        if (xfer.operation != kAicpuOperationWrite &&
+            xfer.operation != kAicpuOperationRead) {
+            return Status::InvalidArgument(
+                "AICPU post batch only supports read or write" LOC_MARK);
+        }
+    }
+
+    AicpuBatchParams param{};
+    param.thread = thread;
+    param.channel = channel;
+    param.status_addr = reinterpret_cast<uint64_t>(status_);
+    param.count = static_cast<uint32_t>(xfers.size());
+    AicpuBatchResult result{};
+    Status status = launch(
+        kernel_->post,
+        {{&param, sizeof(param)},
+         {xfers.data(), xfers.size() * sizeof(xfers[0])}},
+        &result, sizeof(result));
+    if (!status.ok()) return status;
+    if (result.native_rc == -1 &&
+        result.posted == std::numeric_limits<uint32_t>::max()) {
+        return Status::InternalError(
+            "AICPU kernel did not publish a batch result" LOC_MARK);
+    }
+    if (result.posted > xfers.size() ||
+        (result.native_rc == 0 && result.posted != xfers.size()) ||
+        (result.native_rc != 0 && result.posted == xfers.size())) {
+        return Status::InternalError(
+            "AICPU kernel published an inconsistent batch result" LOC_MARK);
+    }
+    posted = result.posted;
+    native_rc = result.native_rc;
+    return Status::OK();
+}
+
+Status AicpuLauncher::launch(aclrtFuncHandle func,
+                             std::initializer_list<KernelArg> kernel_args,
+                             void* result, size_t result_size) {
+    if (!initialized_) {
+        return Status::InternalError(
+            "AICPU launcher is not initialized" LOC_MARK);
+    }
+    if (func == nullptr || result == nullptr ||
+        result_size > sizeof(AicpuBatchResult)) {
+        return Status::InvalidArgument("invalid AICPU launch arguments" LOC_MARK);
     }
     // A launcher created on one thread can be executed on another (for
     // example the channel-0 launcher allocated during createChannels). A
@@ -337,27 +406,21 @@ Status AicpuLauncher::execute(AicpuOperation operation, uint64_t thread,
     ContextGuard guard(context_);
     if (!guard.ok()) return aclError("aclrtSetCurrentContext", guard.rc());
 
-    rc = aclrtMemset(status_, sizeof(int32_t), 0xFF, sizeof(int32_t));
+    rc = aclrtMemset(status_, result_size, 0xFF, result_size);
     if (rc != ACL_SUCCESS) return aclError("aclrtMemset(AICPU status)", rc);
-    AicpuParams param{thread, channel, 0, 0, length,
-                      reinterpret_cast<uint64_t>(status_)};
-    if (operation == AicpuOperation::kWrite) {
-        param.dst = remote_addr;
-        param.src = local_addr;
-    } else if (operation == AicpuOperation::kRead) {
-        param.dst = local_addr;
-        param.src = remote_addr;
-    }
 
     aclrtArgsHandle args = nullptr;
     if ((rc = aclrtKernelArgsInit(func, &args)) != ACL_SUCCESS) {
         return aclError("aclrtKernelArgsInit", rc);
     }
-    aclrtParamHandle param_handle = nullptr;
-    if ((rc = aclrtKernelArgsAppend(args, &param, sizeof(param),
-                                    &param_handle)) != ACL_SUCCESS ||
-        (rc = aclrtKernelArgsFinalize(args)) != ACL_SUCCESS) {
-        return aclError("aclrtKernelArgsAppend/Finalize", rc);
+    for (const auto& kernel_arg : kernel_args) {
+        aclrtParamHandle param_handle = nullptr;
+        rc = aclrtKernelArgsAppend(args, kernel_arg.data, kernel_arg.size,
+                                   &param_handle);
+        if (rc != ACL_SUCCESS) return aclError("aclrtKernelArgsAppend", rc);
+    }
+    if ((rc = aclrtKernelArgsFinalize(args)) != ACL_SUCCESS) {
+        return aclError("aclrtKernelArgsFinalize", rc);
     }
     if ((rc = aclrtLaunchKernelWithConfig(func, 1, stream_, nullptr, args,
                                           nullptr)) != ACL_SUCCESS) {
@@ -366,15 +429,9 @@ Status AicpuLauncher::execute(AicpuOperation operation, uint64_t thread,
     if ((rc = aclrtSynchronizeStream(stream_)) != ACL_SUCCESS) {
         return aclError("aclrtSynchronizeStream", rc);
     }
-    if ((rc = aclrtMemcpy(&native_rc, sizeof(native_rc), status_,
-                          sizeof(native_rc), ACL_MEMCPY_DEVICE_TO_HOST)) !=
-        ACL_SUCCESS) {
-        native_rc = -1;
+    if ((rc = aclrtMemcpy(result, result_size, status_, result_size,
+                          ACL_MEMCPY_DEVICE_TO_HOST)) != ACL_SUCCESS) {
         return aclError("aclrtMemcpy(AICPU status)", rc);
-    }
-    if (native_rc == -1) {
-        return Status::InternalError(
-            "AICPU kernel did not publish an hcomm result" LOC_MARK);
     }
     return Status::OK();
 }

@@ -16,17 +16,19 @@
 #ifndef MOONCAKE_TENT_TRANSPORT_NPU_URMA_AICPU_LAUNCHER_H_
 #define MOONCAKE_TENT_TRANSPORT_NPU_URMA_AICPU_LAUNCHER_H_
 
+#include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
+#include <vector>
 
 #include "acl/acl_rt.h"
+#include "aicpu_params.h"
 #include "tent/common/status.h"
 
 namespace mooncake::tent::npu_urma {
 
 enum class AicpuOperation : uint8_t {
-    kWrite,
-    kRead,
     kDrain,
     kFence,
 };
@@ -46,12 +48,22 @@ class AicpuLauncher {
     Status initialize(int32_t user_dev_id,
                       aclrtContext shared_context = nullptr);
     Status execute(AicpuOperation operation, uint64_t thread, uint64_t channel,
-                   uint64_t local_addr, uint64_t remote_addr, uint64_t length,
                    int32_t& native_rc);
+    Status executeBatch(uint64_t thread, uint64_t channel,
+                        const std::vector<AicpuXferParams>& xfers,
+                        size_t& posted, int32_t& native_rc);
     void shutdown() noexcept;
 
    private:
+    struct KernelArg {
+        const void* data;
+        size_t size;
+    };
+
     aclrtFuncHandle function(AicpuOperation operation) const noexcept;
+    Status launch(aclrtFuncHandle func,
+                  std::initializer_list<KernelArg> args, void* result,
+                  size_t result_size);
 
     bool initialized_{false};
     int32_t user_dev_id_{-1};

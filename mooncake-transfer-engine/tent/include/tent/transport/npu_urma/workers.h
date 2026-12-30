@@ -114,6 +114,7 @@ class NpuUrmaWorkers {
         NpuUrmaPostPath path;
         std::shared_ptr<NpuUrmaEndpoint> endpoint;
         ChannelPtr channel;
+        NpuUrmaContextPtr local_context;
         std::optional<QuotaReservation> quota;
         uint64_t token{0};
         uint64_t bytes{0};
@@ -139,8 +140,13 @@ class NpuUrmaWorkers {
     bool popPending(PendingSlice& pending);
     void enqueueRetry(const PendingSlice& pending);
     void deferPending(const PendingSlice& pending);
-    void processPending(WorkerState& state, size_t worker_index,
-                        const PendingSlice& pending);
+    void processPendingBatch(WorkerState& state, size_t worker_index,
+                             const std::vector<PendingSlice>& pending);
+    bool preparePending(size_t worker_index, const PendingSlice& pending,
+                        std::shared_ptr<Inflight>& prepared);
+    void postPendingBatch(WorkerState& state,
+                          std::vector<std::shared_ptr<Inflight>>& batch);
+    void releaseUnposted(const std::shared_ptr<Inflight>& inflight);
     Status buildRoute(const PendingSlice& pending, Route& route);
     Status chooseAndResolveEndpoint(const PendingSlice& pending,
                                     const Route& route, size_t worker_index,
