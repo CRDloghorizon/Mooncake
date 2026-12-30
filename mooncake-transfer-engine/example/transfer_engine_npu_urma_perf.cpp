@@ -21,6 +21,7 @@
 
 #include <acl/acl.h>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
@@ -561,8 +562,14 @@ int main(int argc, char** argv) {
         LOG(ERROR) << "Unsupported mode: must be 'initiator' or 'target'";
         result = -1;
     }
-    // Match transfer_engine_ascend_direct_perf: CANN's runtime destructor
-    // releases its global state at process exit. Calling aclFinalize() here
-    // and then letting the runtime destructor run again corrupts the heap.
+    if (result == 0) {
+        // The perf has explicitly released its resources. Skip third-party
+        // static destructors as a process-exit teardown validation.
+        LOG(INFO) << "All NPU URMA resources finalized cleanly, exiting process.";
+        google::FlushLogFiles(google::GLOG_INFO);
+        std::fflush(stdout);
+        std::fflush(stderr);
+        _exit(0);
+    }
     return result;
 }
