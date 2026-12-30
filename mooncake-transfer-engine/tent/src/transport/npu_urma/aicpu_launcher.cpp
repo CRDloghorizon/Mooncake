@@ -415,8 +415,8 @@ Status AicpuLauncher::launch(aclrtFuncHandle func,
     }
     for (const auto& kernel_arg : kernel_args) {
         aclrtParamHandle param_handle = nullptr;
-        rc = aclrtKernelArgsAppend(args, kernel_arg.data, kernel_arg.size,
-                                   &param_handle);
+        rc = aclrtKernelArgsAppend(args, const_cast<void*>(kernel_arg.data),
+                                   kernel_arg.size, &param_handle);
         if (rc != ACL_SUCCESS) return aclError("aclrtKernelArgsAppend", rc);
     }
     if ((rc = aclrtKernelArgsFinalize(args)) != ACL_SUCCESS) {
