@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -183,6 +184,7 @@ std::unique_ptr<TransferEngine> createEngine(
     }
 
     auto config = std::make_shared<Config>();
+    config->set("log_level", "warning");
     config->set("local_segment_name", FLAGS_local_server_name);
     config->set("metadata_type", "p2p");
     config->set("metadata_servers", FLAGS_metadata_server);
@@ -413,10 +415,11 @@ int initiator() {
         const uint64_t duration = (stop_tv.tv_sec - start_tv.tv_sec) * 1000000.0 +
                                   (stop_tv.tv_usec - start_tv.tv_usec);
 
-        LOG(INFO) << "Test completed: duration " << duration
+        std::cout << "Test completed: duration " << duration
                   << "us, block size " << block_size / 1024 << "KB, total size "
                   << FLAGS_batch_size * block_size / 1024 << "KB , throughput "
-                  << calculateRate(FLAGS_batch_size * block_size, duration);
+                  << calculateRate(FLAGS_batch_size * block_size, duration)
+                  << std::endl;
         LOG(INFO) << "NPU URMA perf cleanup stage=free_batch phase=begin "
                   << "batch_id=" << batch_id;
         status = engine->freeBatch(batch_id);
