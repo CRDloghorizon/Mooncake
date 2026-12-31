@@ -149,7 +149,8 @@ struct NpuUrmaBootstrapDesc {
     uint32_t role = 0;               // 0 = client, 1 = server
     std::string channel_name;
     uint32_t channel_num = 0;
-    uint32_t notify_num = 0;
+    // One notify resource is required for UB Drain on every channel.
+    uint32_t notify_num = 1;
     // The built-in URMA channel requires exchangeAllMems; remote memory
     // handles are therefore never carried here.
     bool exchange_all_mems = true;

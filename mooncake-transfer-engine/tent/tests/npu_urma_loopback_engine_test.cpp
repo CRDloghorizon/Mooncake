@@ -518,6 +518,18 @@ TEST(NpuUrmaEndpointTest, FailedHandshakeQuiesceSkipsFenceAndDrain) {
     EXPECT_EQ(stats.poll_calls, 0u);
 }
 
+TEST(NpuUrmaEndpointTest, MissingDrainNotifyIsRejectedBeforeChannelCreate) {
+    auto adapter = npu_urma::createLoopbackHcommAdapter();
+    NpuUrmaEndpointPair pair;
+    ASSERT_TRUE(makeDeviceEndpointPair(adapter, pair));
+    pair.remote_desc.notify_num = 0;
+
+    const Status status = pair.local_endpoint->connect(pair.remote_desc, 50);
+    EXPECT_FALSE(status.ok());
+    EXPECT_TRUE(pair.local_endpoint->failed());
+    EXPECT_EQ(pair.local_endpoint->channelCount(), 0u);
+}
+
 TEST(NpuUrmaEndpointTest, BackgroundHandshakeDriverCompletesPassiveEndpoint) {
     auto adapter = npu_urma::createLoopbackHcommAdapter();
     NpuUrmaEndpointPair pair;

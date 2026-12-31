@@ -160,7 +160,8 @@ Status NpuUrmaEndpoint::makeBootstrapDesc(const std::string& segment_name,
     output.role = role_;
     output.channel_name = channel_name_base_;
     output.channel_num = channel_count_;
-    output.notify_num = 0;
+    // UB Drain requires one notify resource on every channel.
+    output.notify_num = 1;
     output.exchange_all_mems = true;
     output.endpoint_generation = generation_;
     output.segment_generation = segment_generation;
@@ -196,6 +197,10 @@ Status NpuUrmaEndpoint::startLocked(const NpuUrmaBootstrapDesc& peer) {
     if (peer.channel_name != channel_name_base_) {
         return failLocked(Status::InvalidArgument(
             "peer channel name does not match the local name" LOC_MARK));
+    }
+    if (peer.notify_num != 1) {
+        return failLocked(Status::InvalidArgument(
+            "peer notify count does not provide UB Drain resources" LOC_MARK));
     }
     EndpointSpec remote;
     remote.protocol = peer.local_protocol;

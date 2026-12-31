@@ -535,11 +535,9 @@ class RealHcommAdapter final : public HcommAdapter {
             fillEndpointDesc(spec.remote, descs[i].remoteEndpoint);
             descs[i].role = static_cast<HcommSocketRole>(spec.role);
             descs[i].port = spec.port;
-            // The built-in URMA channel cannot take memory handles from the
-            // descriptor, and this data path completes through drain and
-            // fence, so it builds no notify.
+            // UB Drain is a no-op without its notify resources.
             descs[i].exchangeAllMems = true;
-            descs[i].notifyNum = 0;
+            descs[i].notifyNum = 1;
             descs[i].ubAttr.sqDepth = spec.sq_depth;
             descs[i].ubAttr.scqDepth = spec.scq_depth;
             descs[i].qos = spec.qos;

@@ -648,9 +648,11 @@ channel, so D2D requires different devices.
 The Device-channel AICPU path copies `HcommBatchTransferDesc` arrays into
 request-owned Device buffers and retains a single-argument kernel ABI. Each
 launch carries at most 128 descriptors; larger adapter batches are chunked.
-The kernel uses `HcommBatchTransferOnThread` inside
-`HcommBatchModeStart` / `HcommBatchModeEnd`, followed by
-`HcommChannelDrainOnThread` to wait for the submitted transfer to finish.
+Both endpoints must use `notifyNum=1`; bootstrap rejects a mismatch before
+channel creation because UB Drain otherwise skips its completion path. The
+kernel uses `HcommBatchTransferOnThread` inside `HcommBatchModeStart` /
+`HcommBatchModeEnd`, followed by `HcommChannelDrainOnThread` to wait for the
+submitted transfer to finish.
 Only `HCCL_E_NOT_SUPPORT` from BatchTransfer falls back to ordered
 per-descriptor READ/WRITE OnThread calls. Host CPU channels retain their
 existing NBI and Drain/Fence path.

@@ -243,6 +243,10 @@ struct NpuUrmaTransport::Impl {
             response.reply_msg = "channel count mismatch";
             return -1;
         }
+        if (request.notify_num != 1) {
+            response.reply_msg = "UB Drain requires notify_num=1";
+            return -1;
+        }
 
         npu_urma::NpuUrmaContextPtr local;
         for (const auto& context : contexts) {
