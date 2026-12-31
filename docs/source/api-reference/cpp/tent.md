@@ -650,9 +650,10 @@ request-owned Device buffers and retains a single-argument kernel ABI. Each
 launch carries at most 128 descriptors; larger adapter batches are chunked.
 The kernel uses `HcommBatchTransferOnThread` inside
 `HcommBatchModeStart` / `HcommBatchModeEnd`, followed by
-`HcommChannelFenceOnThread`. Only `HCCL_E_NOT_SUPPORT` from BatchTransfer
-falls back to ordered per-descriptor READ/WRITE OnThread calls. Host CPU
-channels retain their existing NBI and Drain/Fence path.
+`HcommChannelDrainOnThread` to wait for the submitted transfer to finish.
+Only `HCCL_E_NOT_SUPPORT` from BatchTransfer falls back to ordered
+per-descriptor READ/WRITE OnThread calls. Host CPU channels retain their
+existing NBI and Drain/Fence path.
 
 Submission and completion are separate: result and completion-flag D2H copies
 follow the launch on the same stream, without a per-post stream
@@ -664,10 +665,11 @@ result processing provide the final drain before teardown. See
 [NPU URMA Transport](../../design/transfer-engine/transport/npu_urma_transport.md)
 for the data-path details.
 
-The current AICPU JSON no longer registers `TentNpuUrmaAicpuDrain`; normal
-completion does not launch Drain. After upgrading from an older package,
-rebuild and reinstall the AICPU tar, kernel `.so`, and JSON together instead of
-only relinking the example or host binary.
+The current AICPU JSON does not register a separate `TentNpuUrmaAicpuDrain`;
+normal completion invokes `HcommChannelDrainOnThread` inside each Post kernel.
+After upgrading from an older package, rebuild and reinstall the AICPU tar,
+kernel `.so`, and JSON together instead of only relinking the example or host
+binary.
 
 For D2D, start a Device target and an initiator on different NPUs:
 

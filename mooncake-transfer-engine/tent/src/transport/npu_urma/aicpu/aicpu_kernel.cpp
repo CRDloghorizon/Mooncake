@@ -29,6 +29,8 @@ __attribute__((weak)) int32_t HcommBatchTransferOnThread(
     const HcommBatchTransferDesc* transferDescs, uint32_t transferDescNum);
 __attribute__((weak)) int32_t HcommChannelFenceOnThread(
     ThreadHandle thread, ChannelHandle channel);
+__attribute__((weak)) int32_t HcommChannelDrainOnThread(
+    ThreadHandle thread, ChannelHandle channel);
 __attribute__((weak)) int32_t HcommBatchModeStart(const char* batchTag);
 __attribute__((weak)) int32_t HcommBatchModeEnd(const char* batchTag);
 }
@@ -104,9 +106,9 @@ extern "C" uint32_t TentNpuUrmaAicpuPost(AicpuBatchParams* param) {
         }
     }
     if (rc == 0) {
-        rc = HcommChannelFenceOnThread == nullptr
+        rc = HcommChannelDrainOnThread == nullptr
                  ? kNotSupport
-                 : HcommChannelFenceOnThread(thread, channel);
+                 : HcommChannelDrainOnThread(thread, channel);
     }
 
     const int32_t end_rc = HcommBatchModeEnd == nullptr

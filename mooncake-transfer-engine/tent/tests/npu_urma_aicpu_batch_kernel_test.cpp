@@ -34,6 +34,7 @@ enum class CallType {
     kWrite,
     kRead,
     kFence,
+    kDrain,
     kEnd,
 };
 
@@ -58,6 +59,7 @@ struct FakeHcommState {
     int32_t write_rc{0};
     int32_t read_rc{0};
     int32_t fence_rc{0};
+    int32_t drain_rc{0};
     int32_t end_rc{0};
 };
 
@@ -167,6 +169,15 @@ extern "C" int32_t HcommChannelFenceOnThread(ThreadHandle thread,
     return fake_hcomm.fence_rc;
 }
 
+extern "C" int32_t HcommChannelDrainOnThread(ThreadHandle thread,
+                                              ChannelHandle channel) {
+    Call call{CallType::kDrain};
+    call.thread = thread;
+    call.channel = channel;
+    fake_hcomm.calls.push_back(call);
+    return fake_hcomm.drain_rc;
+}
+
 extern "C" int32_t HcommBatchModeEnd(const char* batchTag) {
     Call call{CallType::kEnd};
     call.tag = batchTag;
@@ -177,7 +188,7 @@ extern "C" int32_t HcommBatchModeEnd(const char* batchTag) {
 namespace mooncake::tent::npu_urma {
 namespace {
 
-TEST_F(NpuUrmaAicpuBatchKernelTest, SubmitsOneNativeBatchWithFence) {
+TEST_F(NpuUrmaAicpuBatchKernelTest, SubmitsOneNativeBatchWithDrain) {
     std::array<HcommBatchTransferDesc, kAicpuMaxDescriptorsPerLaunch> descs{};
     for (uint32_t i = 0; i < descs.size(); ++i) {
         descs[i] = makeDescriptor(i % 2 == 0 ? HCOMM_TRANSFER_TYPE_WRITE
@@ -198,7 +209,7 @@ TEST_F(NpuUrmaAicpuBatchKernelTest, SubmitsOneNativeBatchWithFence) {
     EXPECT_EQ(fake_hcomm.calls[1].channel, param.channel);
     EXPECT_EQ(fake_hcomm.calls[1].descs, descs.data());
     EXPECT_EQ(fake_hcomm.calls[1].count, descs.size());
-    EXPECT_EQ(fake_hcomm.calls[2].type, CallType::kFence);
+    EXPECT_EQ(fake_hcomm.calls[2].type, CallType::kDrain);
     EXPECT_EQ(fake_hcomm.calls[2].thread, param.thread);
     EXPECT_EQ(fake_hcomm.calls[2].channel, param.channel);
     EXPECT_EQ(fake_hcomm.calls[3].type, CallType::kEnd);
@@ -219,7 +230,7 @@ TEST_F(NpuUrmaAicpuBatchKernelTest, FallsBackInDescriptorOrder) {
     EXPECT_EQ(result.native_rc, 0);
     const std::array<CallType, 7> expected{
         CallType::kStart, CallType::kBatch, CallType::kWrite, CallType::kRead,
-        CallType::kWrite, CallType::kFence, CallType::kEnd,
+        CallType::kWrite, CallType::kDrain, CallType::kEnd,
     };
     ASSERT_EQ(fake_hcomm.calls.size(), expected.size());
     for (size_t i = 0; i < expected.size(); ++i) {
@@ -235,13 +246,13 @@ TEST_F(NpuUrmaAicpuBatchKernelTest, FallsBackInDescriptorOrder) {
     }
 }
 
-TEST_F(NpuUrmaAicpuBatchKernelTest, BatchErrorSkipsFallbackAndFence) {
+TEST_F(NpuUrmaAicpuBatchKernelTest, BatchErrorSkipsFallbackAndDrain) {
     HcommBatchTransferDesc desc =
         makeDescriptor(HCOMM_TRANSFER_TYPE_WRITE, 0x1000, 0x2000, 11);
     AicpuBatchResult result{};
     auto param = makeParams(&desc, 1, result);
     fake_hcomm.batch_rc = 41;
-    fake_hcomm.fence_rc = 42;
+    fake_hcomm.drain_rc = 42;
     fake_hcomm.end_rc = 43;
 
     EXPECT_EQ(TentNpuUrmaAicpuPost(&param), 0U);
@@ -255,18 +266,18 @@ TEST_F(NpuUrmaAicpuBatchKernelTest, BatchErrorSkipsFallbackAndFence) {
     }
 }
 
-TEST_F(NpuUrmaAicpuBatchKernelTest, FenceErrorIsFirstResult) {
+TEST_F(NpuUrmaAicpuBatchKernelTest, DrainErrorIsFirstResult) {
     HcommBatchTransferDesc desc =
         makeDescriptor(HCOMM_TRANSFER_TYPE_READ, 0x1000, 0x2000, 11);
     AicpuBatchResult result{};
     auto param = makeParams(&desc, 1, result);
-    fake_hcomm.fence_rc = 51;
+    fake_hcomm.drain_rc = 51;
     fake_hcomm.end_rc = 52;
 
     EXPECT_EQ(TentNpuUrmaAicpuPost(&param), 0U);
-    EXPECT_EQ(result.native_rc, fake_hcomm.fence_rc);
+    EXPECT_EQ(result.native_rc, fake_hcomm.drain_rc);
     const std::array<CallType, 4> expected{
-        CallType::kStart, CallType::kBatch, CallType::kFence, CallType::kEnd,
+        CallType::kStart, CallType::kBatch, CallType::kDrain, CallType::kEnd,
     };
     ASSERT_EQ(fake_hcomm.calls.size(), expected.size());
     for (size_t i = 0; i < expected.size(); ++i) {
