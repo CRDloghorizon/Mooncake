@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -166,6 +167,13 @@ struct AicpuRequest {
                 LOG(ERROR) << "aclrtFreeHost(AICPU flag) failed, rc=" << rc;
             }
         }
+        if (host_descs != nullptr) {
+            const int32_t rc = aclrtFreeHost(host_descs);
+            if (rc != ACL_SUCCESS) {
+                LOG(ERROR) << "aclrtFreeHost(AICPU descriptors) failed, rc="
+                           << rc;
+            }
+        }
     }
 
     AicpuBatchResult* hostResult() const noexcept {
@@ -185,6 +193,7 @@ struct AicpuRequest {
     void* result{nullptr};
     void* host_result{nullptr};
     void* host_flag{nullptr};
+    void* host_descs{nullptr};
     std::vector<uint64_t> tokens;
     // Valid once the stream is synchronized, either by its async D2H or by
     // the forced-poll synchronous fallback.
@@ -507,27 +516,40 @@ Status AicpuLauncher::executeBatch(
         const size_t count = std::min<size_t>(
             descs.size() - posted, kAicpuMaxDescriptorsPerLaunch);
         const size_t bytes = count * sizeof(HcommBatchTransferDesc);
-        auto request = std::make_unique<AicpuRequest>(user_dev_id_, context_,
-                                                      stream_);
+        std::unique_ptr<AicpuRequest> request;
+        if (free_requests_.empty()) {
+            request = std::make_unique<AicpuRequest>(user_dev_id_, context_,
+                                                     stream_);
+            constexpr size_t kMaxDescBytes =
+                kAicpuMaxDescriptorsPerLaunch * sizeof(HcommBatchTransferDesc);
+            if ((rc = aclrtMalloc(&request->descs, kMaxDescBytes,
+                                  ACL_MEM_MALLOC_NORMAL_ONLY)) != ACL_SUCCESS) {
+                return aclError("aclrtMalloc(AICPU descriptors)", rc);
+            }
+            if ((rc = aclrtMalloc(&request->result, sizeof(AicpuBatchResult),
+                                  ACL_MEM_MALLOC_NORMAL_ONLY)) != ACL_SUCCESS) {
+                return aclError("aclrtMalloc(AICPU batch result)", rc);
+            }
+            if ((rc = aclrtMallocHost(&request->host_result,
+                                      sizeof(AicpuBatchResult))) !=
+                ACL_SUCCESS) {
+                return aclError("aclrtMallocHost(AICPU batch result)", rc);
+            }
+            if ((rc = aclrtMallocHost(&request->host_flag, sizeof(uint64_t))) !=
+                ACL_SUCCESS) {
+                return aclError("aclrtMallocHost(AICPU host flag)", rc);
+            }
+            if ((rc = aclrtMallocHost(&request->host_descs, kMaxDescBytes)) !=
+                ACL_SUCCESS) {
+                return aclError("aclrtMallocHost(AICPU descriptors)", rc);
+            }
+        } else {
+            request = std::move(free_requests_.back());
+            free_requests_.pop_back();
+        }
         request->tokens.assign(tokens.begin() + posted,
                                tokens.begin() + posted + count);
-
-        if ((rc = aclrtMalloc(&request->descs, bytes,
-                              ACL_MEM_MALLOC_NORMAL_ONLY)) != ACL_SUCCESS) {
-            return aclError("aclrtMalloc(AICPU descriptors)", rc);
-        }
-        if ((rc = aclrtMalloc(&request->result, sizeof(AicpuBatchResult),
-                              ACL_MEM_MALLOC_NORMAL_ONLY)) != ACL_SUCCESS) {
-            return aclError("aclrtMalloc(AICPU batch result)", rc);
-        }
-        if ((rc = aclrtMallocHost(&request->host_result,
-                                  sizeof(AicpuBatchResult))) != ACL_SUCCESS) {
-            return aclError("aclrtMallocHost(AICPU batch result)", rc);
-        }
-        if ((rc = aclrtMallocHost(&request->host_flag, sizeof(uint64_t))) !=
-            ACL_SUCCESS) {
-            return aclError("aclrtMallocHost(AICPU host flag)", rc);
-        }
+        request->result_available_after_sync = false;
         *request->hostResult() = AicpuBatchResult{-1, 0};
         *request->hostFlag() = 0;
 
@@ -537,14 +559,14 @@ Status AicpuLauncher::executeBatch(
             retain_unlaunched(std::move(request));
             return aclError("aclrtMemsetAsync(AICPU batch result)", rc);
         }
-        // The descriptor vector is owned by the caller and released on return.
-        // Match HIXL's synchronous H2D copy; only the launch and completion
-        // notifications are asynchronous.
-        rc = aclrtMemcpy(request->descs, bytes, descs.data() + posted, bytes,
-                         ACL_MEMCPY_HOST_TO_DEVICE);
+        // The pinned staging buffer stays owned by the pending request until
+        // the stream reaches its completion flag.
+        std::memcpy(request->host_descs, descs.data() + posted, bytes);
+        rc = aclrtMemcpyAsync(request->descs, bytes, request->host_descs, bytes,
+                              ACL_MEMCPY_HOST_TO_DEVICE, stream_);
         if (rc != ACL_SUCCESS) {
             retain_unlaunched(std::move(request));
-            return aclError("aclrtMemcpy(AICPU descriptors)", rc);
+            return aclError("aclrtMemcpyAsync(AICPU descriptors)", rc);
         }
 
         AicpuBatchParams param{};
@@ -633,6 +655,9 @@ Status AicpuLauncher::poll(std::vector<Completed>& completed) {
         for (const uint64_t token : request->tokens) {
             completed.push_back(Completed{token, native_rc});
         }
+        request->tokens.clear();
+        request->result_available_after_sync = false;
+        free_requests_.push_back(std::move(request));
         pending_.pop_front();
     }
     if (force) force_complete_ = false;
@@ -683,6 +708,8 @@ void AicpuLauncher::shutdown() noexcept {
                 // alive instead of letting in-flight DMA access freed memory.
                 for (auto& request : pending_) (void)request.release();
                 pending_.clear();
+                for (auto& request : free_requests_) (void)request.release();
+                free_requests_.clear();
                 stream_ = nullptr;
                 status_ = nullptr;
                 device_one_ = nullptr;
@@ -698,6 +725,7 @@ void AicpuLauncher::shutdown() noexcept {
             stream_ = nullptr;
         }
         pending_.clear();
+        free_requests_.clear();
         force_complete_ = false;
         if (status_ != nullptr) {
             (void)aclrtFree(status_);

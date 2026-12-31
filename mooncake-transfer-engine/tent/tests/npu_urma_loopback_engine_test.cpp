@@ -280,6 +280,28 @@ TEST_F(NpuUrmaLoopbackEngineTest, RequestsSharePostBatchPerWorkerChannel) {
     }
 }
 
+TEST_F(NpuUrmaLoopbackEngineTest, DrainBatchIsNotCappedBySharedRailQuota) {
+    constexpr size_t kRequestCount = 32;
+    constexpr size_t kRequestLength = 16 * 1024;
+    std::vector<Request> requests;
+    for (size_t i = 0; i < kRequestCount; ++i) {
+        const size_t offset = i * kRequestLength;
+        for (size_t j = 0; j < kRequestLength; ++j) {
+            client_buffer_[offset + j] = pattern(offset + j, 5);
+        }
+        requests.push_back(
+            makeRequest(Request::WRITE, offset, kRequestLength, NPU_URMA));
+    }
+
+    ASSERT_EQ(run(requests), 1);
+    const auto stats = npu_urma::mock::loopbackStats();
+    EXPECT_EQ(stats.write_requests, kRequestCount);
+    EXPECT_EQ(stats.max_post_batch, 16u);
+    for (size_t i = 0; i < kRequestCount * kRequestLength; ++i) {
+        ASSERT_EQ(server_buffer_[i], pattern(i, 5)) << "offset " << i;
+    }
+}
+
 TEST_F(NpuUrmaLoopbackEngineTest, OutOfRangeTargetFails) {
     // The target range ends past the server's registered buffer. The engine
     // may reject it at submit time or fail the task; it must not complete.

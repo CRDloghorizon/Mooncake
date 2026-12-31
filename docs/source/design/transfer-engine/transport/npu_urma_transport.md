@@ -23,11 +23,13 @@ D2D requires two different NPUs because hcomm does not support a same-card loopb
 
 ## AICPU Batch Submission
 
-For Device endpoints, the adapter translates transfers into zero-initialized `HcommBatchTransferDesc` entries. Each asynchronous request owns a Device descriptor buffer, and the host launcher copies the descriptors to that buffer before enqueueing `TentNpuUrmaAicpuPost`. The `CPU_KERNEL_MODE=0` ABI still has one `AicpuBatchParams*` argument; it points to the Device array instead of embedding descriptors in the kernel task arguments. A launch carries at most 128 descriptors. Larger adapter batches are split into independent chunks on the same channel stream, preserving submission order.
+For Device endpoints, the adapter translates transfers into zero-initialized `HcommBatchTransferDesc` entries. Each launcher retains a pool of reusable request slots. A slot owns a Device descriptor buffer and a pinned Host staging buffer, both sized for 128 descriptors. The host copies descriptors into pinned staging and enqueues asynchronous H2D on the channel stream, avoiding per-chunk ACL allocations and synchronous descriptor copies. Completed slots return to this pool after their ordered completion. The `CPU_KERNEL_MODE=0` ABI still has one `AicpuBatchParams*` argument; it points to the Device array instead of embedding descriptors in the kernel task arguments. A launch carries at most 128 descriptors. Larger adapter batches are split into independent chunks on the same channel stream, preserving submission order.
 
 The kernel wraps each chunk in `HcommBatchModeStart` / `HcommBatchModeEnd`, submits the whole chunk with one `HcommBatchTransferOnThread` call, and executes `HcommChannelFenceOnThread` after successful submission. Only an explicit `HCCL_E_NOT_SUPPORT` result from `HcommBatchTransferOnThread` falls back to ordered per-descriptor `HcommWriteOnThread` / `HcommReadOnThread` calls within the same BatchMode, followed by Fence. Other native errors are reported without a per-descriptor replay.
 
 Host CPU channels (`thread == 0`) keep their existing NBI submission and Drain/Fence completion path; they do not use the AICPU Batch API.
+
+The shared outstanding budget is `channel_per_endpoint * drain_batch` work requests per physical rail and per local device, with saturated multiplication for the corresponding byte limit. This preserves backpressure without limiting every worker on the rail to one channel's batch. A smaller `worker_count` does not reduce this configured budget, although actual concurrency remains limited by the active workers and available channels.
 
 ## Asynchronous Completion and Quiesce
 
@@ -178,11 +180,13 @@ For a quick single-size smoke test, use `--block_size=65536 --block_iteration=1`
 | `--batch_size` | Number of Requests in one measured batch | `32` |
 | `--block_iteration` | Number of measurements; the Request size doubles each time | `10` |
 | `--slice_size` | NPU URMA hcomm slice size in bytes | `65536` |
+| `--worker_count` | NPU URMA worker thread count | `6` |
+| `--channel_per_endpoint` | NPU URMA channel count per endpoint | `6` |
 | `--drain_batch` | Maximum pending slices popped per worker iteration | `16` |
 | `--report_unit` | Throughput unit: `GB`, `GiB`, `Gb`, `MB`, `MiB`, `Mb`, `KB`, `KiB`, or `Kb` | `GB` |
 | `--report_precision` | Number of digits after the decimal point | `2` |
 
-`--drain_batch` sets `transports/npu_urma/drain_batch` and must be greater than zero. It controls transport scheduling, not the number of public Requests in a measured batch; `--batch_size` retains that meaning. Values greater than 128 are valid: when an adapter batch exceeds the launch limit, the launcher splits it into chunks of at most 128 descriptors. There is no separate AICPU batch-size option.
+`--worker_count` and `--channel_per_endpoint` set the corresponding TENT transport parameters. Both must be greater than zero, and `worker_count` must not exceed `channel_per_endpoint`. `--drain_batch` sets `transports/npu_urma/drain_batch` and must also be greater than zero. It controls transport scheduling, not the number of public Requests in a measured batch; `--batch_size` retains that meaning. Values greater than 128 are valid: when an adapter batch exceeds the launch limit, the launcher splits it into chunks of at most 128 descriptors. There is no separate AICPU batch-size option.
 
 ### Warm-up and Output
 
@@ -204,7 +208,7 @@ Failed or timed-out batches stop the example without printing a bandwidth result
 
 3. **Route verification**: Check the target's `Target ready` log before comparing results. D2D must show an `npu:N` target location. D2H must show a `cpu:0` target location.
 
-4. **Fair comparison with Ascend Direct**: Use the same `--block_size`, `--batch_size`, `--block_iteration`, `--operation`, and `--report_unit` on both backends. `--slice_size` and `--drain_batch` are specific to NPU URMA and are independent of the Request count; keep them fixed when comparing NPU URMA revisions. For NPU URMA tuning, compare `--drain_batch=16/32/64/128` over multiple runs rather than treating a single result as evidence of improvement.
+4. **Fair comparison with Ascend Direct**: Use the same `--block_size`, `--batch_size`, `--block_iteration`, `--operation`, and `--report_unit` on both backends. `--slice_size`, `--worker_count`, `--channel_per_endpoint`, and `--drain_batch` are specific to NPU URMA and are independent of the Request count; keep them fixed when comparing NPU URMA revisions. For NPU URMA tuning, compare worker/channel counts and `--drain_batch=16/32/64/128` over multiple runs rather than treating a single result as evidence of improvement.
 
 5. **Topology scope**: This is a manual hardware benchmark for the supported UB CTP supernode topology, not a CLOS benchmark. Mock loopback results are functional only and must not be used as bandwidth evidence.
 

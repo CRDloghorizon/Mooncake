@@ -579,11 +579,20 @@ Status NpuUrmaTransport::install(std::string& local_segment_name,
         static_cast<uint64_t>(impl_->params.endpoint_cooldown_ms) * 1'000'000ULL;
     impl_->rails = std::make_unique<npu_urma::RailMonitor>(rail_config);
 
+    auto saturatedProduct = [](uint64_t lhs, uint64_t rhs) {
+        if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {
+            return std::numeric_limits<uint64_t>::max();
+        }
+        return lhs * rhs;
+    };
+    // Budget one full worker batch per configured channel instead of limiting
+    // the entire rail to a single channel's batch.
     npu_urma::QuotaLimits path_limits;
-    path_limits.max_outstanding_wrs =
-        static_cast<uint64_t>(impl_->params.channel_per_endpoint);
+    path_limits.max_outstanding_wrs = saturatedProduct(
+        impl_->params.channel_per_endpoint, impl_->params.drain_batch);
     path_limits.max_inflight_bytes =
-        path_limits.max_outstanding_wrs * impl_->params.slice_size;
+        saturatedProduct(path_limits.max_outstanding_wrs,
+                         impl_->params.slice_size);
     impl_->quota =
         std::make_unique<npu_urma::QuotaManager>(path_limits, path_limits);
     for (const auto& context : impl_->contexts) {

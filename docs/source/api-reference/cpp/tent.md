@@ -702,12 +702,18 @@ pass the target's value as `--segment_id`.
 
 Each measured row uses the Ascend Direct example's format: duration, block size,
 total batch bytes, and throughput. `--slice_size` controls the hcomm slice size
-independently of the Request size. `--drain_batch` defaults to 16, must be
-greater than zero, and sets `transports/npu_urma/drain_batch`, the maximum
-number of pending slices popped per worker iteration. Values above 128 are
-valid and are chunked into launches of at most 128 descriptors when needed.
-This transport scheduling option does not change `--batch_size`, which remains
-the number of public Requests in a measured batch.
+independently of the Request size. `--worker_count` and
+`--channel_per_endpoint` both default to 6; each must be positive, and
+`worker_count` must not exceed `channel_per_endpoint`. `--drain_batch` defaults
+to 16, must be greater than zero, and sets `transports/npu_urma/drain_batch`,
+the maximum number of pending slices popped per worker iteration. Values above
+128 are valid and are chunked into launches of at most 128 descriptors when
+needed. This transport scheduling option does not change `--batch_size`, which
+remains the number of public Requests in a measured batch. The shared
+outstanding budget is `channel_per_endpoint * drain_batch` work requests per
+physical rail and per local device. Each launcher reuses request slots with
+Device descriptors and pinned Host staging, so descriptor H2D can run
+asynchronously without per-chunk ACL allocations.
 
 Failed or timed-out batches stop the example without producing a bandwidth
 result for that iteration. This is a manual hardware benchmark within the

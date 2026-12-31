@@ -54,6 +54,9 @@ DEFINE_bool(target_host_mem, false,
             "Allocate target buffers in host DRAM (cpu:0) instead of NPU "
             "memory");
 DEFINE_uint64(slice_size, 65536, "NPU URMA hcomm slice size in bytes");
+DEFINE_uint32(worker_count, 6, "NPU URMA worker thread count");
+DEFINE_uint32(channel_per_endpoint, 6,
+              "NPU URMA channel count per endpoint");
 DEFINE_uint32(drain_batch, 16,
               "Maximum NPU URMA slices popped per worker iteration");
 DEFINE_string(report_unit, "GB", "Report unit: GB|GiB|Gb|MB|MiB|Mb|KB|KiB|Kb");
@@ -201,6 +204,10 @@ std::unique_ptr<TransferEngine> createEngine(
     config->set("transports/ascend_direct/enable", false);
     config->set("transports/npu_urma/enable", true);
     config->set("transports/npu_urma/device_filter", endpoint_names);
+    config->set("transports/npu_urma/worker_count",
+                static_cast<int64_t>(FLAGS_worker_count));
+    config->set("transports/npu_urma/channel_per_endpoint",
+                static_cast<int64_t>(FLAGS_channel_per_endpoint));
     config->set("transports/npu_urma/slice_size",
                 static_cast<int64_t>(FLAGS_slice_size));
     config->set("transports/npu_urma/drain_batch",
@@ -553,9 +560,12 @@ int main(int argc, char** argv) {
     g_deviceLogicId = FLAGS_device_logicid;
     if (FLAGS_metadata_server != "P2PHANDSHAKE" || FLAGS_batch_size <= 0 ||
         FLAGS_block_size == 0 || FLAGS_block_iteration == 0 ||
-        FLAGS_slice_size == 0 || FLAGS_drain_batch == 0) {
+        FLAGS_slice_size == 0 || FLAGS_drain_batch == 0 ||
+        FLAGS_worker_count == 0 || FLAGS_channel_per_endpoint == 0 ||
+        FLAGS_worker_count > FLAGS_channel_per_endpoint) {
         LOG(ERROR) << "Invalid metadata_server, batch_size, block_size, "
-                      "block_iteration, slice_size or drain_batch";
+                      "block_iteration, slice_size, drain_batch, worker_count "
+                      "or channel_per_endpoint";
         exitAfterFlush(-1);
     }
 

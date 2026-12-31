@@ -70,8 +70,10 @@ class AicpuLauncher {
     std::shared_ptr<AicpuKernel> kernel_;
     void* status_{nullptr};
     void* device_one_{nullptr};
-    // The launcher owns requests until their ordered completion or shutdown.
+    // The launcher owns requests until their ordered completion, then retains
+    // their ACL allocations for reuse.
     std::deque<std::unique_ptr<AicpuRequest>> pending_;
+    std::vector<std::unique_ptr<AicpuRequest>> free_requests_;
     bool force_complete_{false};
 };
 
