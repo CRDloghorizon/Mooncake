@@ -19,6 +19,7 @@
 #include <glog/logging.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -322,7 +323,7 @@ Status AicpuLauncher::execute(AicpuOperation operation, uint64_t thread,
     param.thread = thread;
     param.channel = channel;
     param.status_addr = reinterpret_cast<uint64_t>(status_);
-    Status status = launch(func, {{&param, sizeof(param)}}, &native_rc,
+    Status status = launch(func, &param, sizeof(param), &native_rc,
                            sizeof(native_rc));
     if (!status.ok()) return status;
     if (native_rc == -1) {
@@ -340,9 +341,6 @@ Status AicpuLauncher::executeBatch(uint64_t thread, uint64_t channel,
     if (xfers.empty()) {
         return Status::InvalidArgument("AICPU post batch is empty" LOC_MARK);
     }
-    if (xfers.size() > std::numeric_limits<uint32_t>::max()) {
-        return Status::InvalidArgument("AICPU post batch is too large" LOC_MARK);
-    }
     if (!kernel_ || kernel_->post == nullptr) {
         return Status::InternalError("missing AICPU post function" LOC_MARK);
     }
@@ -354,43 +352,49 @@ Status AicpuLauncher::executeBatch(uint64_t thread, uint64_t channel,
         }
     }
 
-    AicpuBatchParams param{};
-    param.thread = thread;
-    param.channel = channel;
-    param.status_addr = reinterpret_cast<uint64_t>(status_);
-    param.count = static_cast<uint32_t>(xfers.size());
-    AicpuBatchResult result{};
-    Status status = launch(
-        kernel_->post,
-        {{&param, sizeof(param)},
-         {xfers.data(), xfers.size() * sizeof(xfers[0])}},
-        &result, sizeof(result));
-    if (!status.ok()) return status;
-    if (result.native_rc == -1 &&
-        result.posted == std::numeric_limits<uint32_t>::max()) {
-        return Status::InternalError(
-            "AICPU kernel did not publish a batch result" LOC_MARK);
+    while (posted < xfers.size()) {
+        const uint32_t count = static_cast<uint32_t>(std::min<size_t>(
+            xfers.size() - posted, kAicpuMaxBatchSize));
+        AicpuBatchParams param{};
+        param.thread = thread;
+        param.channel = channel;
+        param.status_addr = reinterpret_cast<uint64_t>(status_);
+        param.count = count;
+        for (uint32_t i = 0; i < count; ++i) {
+            param.xfers[i] = xfers[posted + i];
+        }
+
+        AicpuBatchResult result{};
+        Status status = launch(kernel_->post, &param, sizeof(param), &result,
+                               sizeof(result));
+        if (!status.ok()) return status;
+        if (result.native_rc == -1 &&
+            result.posted == std::numeric_limits<uint32_t>::max()) {
+            return Status::InternalError(
+                "AICPU kernel did not publish a batch result" LOC_MARK);
+        }
+        if (result.posted > count ||
+            (result.native_rc == 0 && result.posted != count) ||
+            (result.native_rc != 0 && result.posted == count)) {
+            return Status::InternalError(
+                "AICPU kernel published an inconsistent batch result" LOC_MARK);
+        }
+        posted += result.posted;
+        native_rc = result.native_rc;
+        if (native_rc != 0) return Status::OK();
     }
-    if (result.posted > xfers.size() ||
-        (result.native_rc == 0 && result.posted != xfers.size()) ||
-        (result.native_rc != 0 && result.posted == xfers.size())) {
-        return Status::InternalError(
-            "AICPU kernel published an inconsistent batch result" LOC_MARK);
-    }
-    posted = result.posted;
-    native_rc = result.native_rc;
     return Status::OK();
 }
 
-Status AicpuLauncher::launch(aclrtFuncHandle func,
-                             std::initializer_list<KernelArg> kernel_args,
-                             void* result, size_t result_size) {
+Status AicpuLauncher::launch(aclrtFuncHandle func, void* param,
+                             size_t param_size, void* result,
+                             size_t result_size) {
     if (!initialized_) {
         return Status::InternalError(
             "AICPU launcher is not initialized" LOC_MARK);
     }
-    if (func == nullptr || result == nullptr ||
-        result_size > sizeof(AicpuBatchResult)) {
+    if (func == nullptr || param == nullptr || param_size == 0 ||
+        result == nullptr || result_size > sizeof(AicpuBatchResult)) {
         return Status::InvalidArgument("invalid AICPU launch arguments" LOC_MARK);
     }
     // A launcher created on one thread can be executed on another (for
@@ -413,12 +417,9 @@ Status AicpuLauncher::launch(aclrtFuncHandle func,
     if ((rc = aclrtKernelArgsInit(func, &args)) != ACL_SUCCESS) {
         return aclError("aclrtKernelArgsInit", rc);
     }
-    for (const auto& kernel_arg : kernel_args) {
-        aclrtParamHandle param_handle = nullptr;
-        rc = aclrtKernelArgsAppend(args, const_cast<void*>(kernel_arg.data),
-                                   kernel_arg.size, &param_handle);
-        if (rc != ACL_SUCCESS) return aclError("aclrtKernelArgsAppend", rc);
-    }
+    aclrtParamHandle param_handle = nullptr;
+    rc = aclrtKernelArgsAppend(args, param, param_size, &param_handle);
+    if (rc != ACL_SUCCESS) return aclError("aclrtKernelArgsAppend", rc);
     if ((rc = aclrtKernelArgsFinalize(args)) != ACL_SUCCESS) {
         return aclError("aclrtKernelArgsFinalize", rc);
     }

@@ -45,17 +45,15 @@ uint32_t finish(AicpuParams* param, int32_t rc) {
 using mooncake::tent::npu_urma::AicpuBatchParams;
 using mooncake::tent::npu_urma::AicpuBatchResult;
 using mooncake::tent::npu_urma::AicpuParams;
-using mooncake::tent::npu_urma::AicpuXferParams;
 
-extern "C" uint32_t TentNpuUrmaAicpuPost(AicpuBatchParams* param,
-                                         AicpuXferParams* xfers) {
+extern "C" uint32_t TentNpuUrmaAicpuPost(AicpuBatchParams* param) {
     using namespace mooncake::tent::npu_urma;
     if (param == nullptr || param->status_addr == 0) return 1;
     auto* result = reinterpret_cast<AicpuBatchResult*>(
         static_cast<uintptr_t>(param->status_addr));
     result->native_rc = 0;
     result->posted = 0;
-    if (param->count != 0 && xfers == nullptr) {
+    if (param->count == 0 || param->count > kAicpuMaxBatchSize) {
         result->native_rc = 1;
         return 0;
     }
@@ -63,7 +61,7 @@ extern "C" uint32_t TentNpuUrmaAicpuPost(AicpuBatchParams* param,
     int32_t rc = 0;
     uint32_t posted = 0;
     for (uint32_t i = 0; i < param->count; ++i) {
-        const auto& xfer = xfers[i];
+        const auto& xfer = param->xfers[i];
         if (xfer.operation == kAicpuOperationWrite) {
             rc = HcommWriteOnThread == nullptr
                      ? kNotSupport

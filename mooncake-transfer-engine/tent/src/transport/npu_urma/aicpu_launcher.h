@@ -18,7 +18,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -55,15 +54,9 @@ class AicpuLauncher {
     void shutdown() noexcept;
 
    private:
-    struct KernelArg {
-        const void* data;
-        size_t size;
-    };
-
     aclrtFuncHandle function(AicpuOperation operation) const noexcept;
-    Status launch(aclrtFuncHandle func,
-                  std::initializer_list<KernelArg> args, void* result,
-                  size_t result_size);
+    Status launch(aclrtFuncHandle func, void* param, size_t param_size,
+                  void* result, size_t result_size);
 
     bool initialized_{false};
     int32_t user_dev_id_{-1};

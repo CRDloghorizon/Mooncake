@@ -40,12 +40,16 @@ struct AicpuXferParams {
     uint32_t reserved;
 };
 
+// Matches the default worker drain_batch. The launcher chunks larger batches.
+inline constexpr uint32_t kAicpuMaxBatchSize = 16;
+
 struct AicpuBatchParams {
     uint64_t thread;
     uint64_t channel;
     uint64_t status_addr;
     uint32_t count;
     uint32_t reserved;
+    AicpuXferParams xfers[kAicpuMaxBatchSize];
 };
 
 struct AicpuBatchResult {

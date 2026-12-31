@@ -831,13 +831,13 @@ class RealHcommAdapter final : public HcommAdapter {
             int32_t rc = 0;
             status = real->launcher().executeBatch(real->thread(), real->handle(),
                                                    aicpu_xfers, posted, rc);
-            if (!status.ok()) return status;
             {
                 std::lock_guard<std::mutex> lock(real->mutex());
                 for (size_t i = 0; i < posted; ++i) {
                     real->tokens().push_back(xfers[i].token);
                 }
             }
+            if (!status.ok()) return status;
             if (rc != kHcommOk) {
                 return mapError("AICPU HcommWriteOnThread/HcommReadOnThread",
                                 rc);
