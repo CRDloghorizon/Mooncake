@@ -285,7 +285,7 @@ class RealChannel final : public Channel {
     std::mutex mutex_;
     std::unique_ptr<AicpuLauncher> launcher_;
     aclrtContext acl_context_{nullptr};
-    // Submission order is the only completion order hcomm can express.
+    // Host CPU completion order; AICPU tokens live in the launcher requests.
     std::deque<uint64_t> tokens_;
 };
 
@@ -806,43 +806,35 @@ class RealHcommAdapter final : public HcommAdapter {
             }
         }
 
-        // AICPU OnThread operations execute only inside the launched kernel.
-        // Synchronize and read the submission result before accepting tokens;
-        // never hold the token lock across a launch or stream wait.
+        // AICPU requests carry their tokens in the launcher's ordered request
+        // queue. Native execution status is reported later by poll().
         if (real->thread() != 0) {
             auto status = real->prepareLauncher();
             if (!status.ok()) return status;
-            std::vector<AicpuXferParams> aicpu_xfers;
-            aicpu_xfers.reserve(xfers.size());
-            for (const auto& xfer : xfers) {
-                AicpuXferParams aicpu{};
-                aicpu.len = xfer.length;
+            std::vector<HcommBatchTransferDesc> descs(xfers.size());
+            std::vector<uint64_t> tokens;
+            tokens.reserve(xfers.size());
+            for (size_t i = 0; i < xfers.size(); ++i) {
+                const auto& xfer = xfers[i];
+                tokens.push_back(xfer.token);
                 if (xfer.op == Op::kWrite) {
-                    aicpu.operation = kAicpuOperationWrite;
-                    aicpu.dst = xfer.remote_addr;
-                    aicpu.src = xfer.local_addr;
+                    descs[i].transType = HCOMM_TRANSFER_TYPE_WRITE;
+                    descs[i].transferInfo.write.dst =
+                        reinterpret_cast<void*>(xfer.remote_addr);
+                    descs[i].transferInfo.write.src =
+                        reinterpret_cast<void*>(xfer.local_addr);
+                    descs[i].transferInfo.write.len = xfer.length;
                 } else {
-                    aicpu.operation = kAicpuOperationRead;
-                    aicpu.dst = xfer.local_addr;
-                    aicpu.src = xfer.remote_addr;
-                }
-                aicpu_xfers.push_back(aicpu);
-            }
-            int32_t rc = 0;
-            status = real->launcher().executeBatch(real->thread(), real->handle(),
-                                                   aicpu_xfers, posted, rc);
-            {
-                std::lock_guard<std::mutex> lock(real->mutex());
-                for (size_t i = 0; i < posted; ++i) {
-                    real->tokens().push_back(xfers[i].token);
+                    descs[i].transType = HCOMM_TRANSFER_TYPE_READ;
+                    descs[i].transferInfo.read.dst =
+                        reinterpret_cast<void*>(xfer.local_addr);
+                    descs[i].transferInfo.read.src =
+                        reinterpret_cast<void*>(xfer.remote_addr);
+                    descs[i].transferInfo.read.len = xfer.length;
                 }
             }
-            if (!status.ok()) return status;
-            if (rc != kHcommOk) {
-                return mapError("AICPU HcommWriteOnThread/HcommReadOnThread",
-                                rc);
-            }
-            return Status::OK();
+            return real->launcher().executeBatch(real->thread(), real->handle(),
+                                                 descs, tokens, posted);
         }
 
         std::lock_guard<std::mutex> lock(real->mutex());
@@ -883,16 +875,13 @@ class RealHcommAdapter final : public HcommAdapter {
             return Status::InvalidArgument(
                 "hcomm channel is not ready" LOC_MARK);
         }
-        int32_t rc = 0;
         if (real->thread() != 0) {
             auto status = real->prepareLauncher();
             if (!status.ok()) return status;
-            status = real->launcher().execute(AicpuOperation::kDrain,
-                                              real->thread(), real->handle(), rc);
-            if (!status.ok()) return status;
-        } else {
-            rc = HcommChannelDrainOnThread(real->thread(), real->handle());
+            return real->launcher().poll(completed);
         }
+        const int32_t rc =
+            HcommChannelDrainOnThread(real->thread(), real->handle());
         if (rc != kHcommOk) {
             // No drain guarantee: tokens stay queued and buffers must not be
             // released.

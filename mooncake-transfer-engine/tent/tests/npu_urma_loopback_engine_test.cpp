@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -29,6 +30,7 @@
 #include "loopback_hcomm_adapter.h"
 #include "tent/common/config.h"
 #include "tent/common/types.h"
+#include "tent/transport/npu_urma/completion.h"
 #include "tent/transport/npu_urma/driver_probe.h"
 #include "tent/transport/npu_urma/edge_match.h"
 #include "tent/transport/npu_urma/endpoint_store.h"
@@ -340,6 +342,67 @@ struct ScopedEnvVar {
     std::string old_;
     bool had_old_{false};
 };
+
+TEST(NpuUrmaCompletionTest, PartialPollKeepsOutstanding) {
+    ScopedEnvVar poll_limit(npu_urma::mock::kPollLimitEnv, "1");
+    auto adapter = npu_urma::createLoopbackHcommAdapter();
+    npu_urma::ContextPtr context;
+    ASSERT_TRUE(adapter->openEndpoint(npu_urma::EndpointSpec{}, context).ok());
+    npu_urma::ChannelSpec spec;
+    spec.name = "partial-poll";
+    std::vector<npu_urma::ChannelPtr> channels;
+    ASSERT_TRUE(adapter->createChannels(context, {spec}, channels).ok());
+    ASSERT_EQ(channels.size(), 1u);
+
+    constexpr size_t kCount = 4;
+    std::array<uint8_t, kCount> source{};
+    std::array<uint8_t, kCount> target{};
+    std::vector<npu_urma::Xfer> xfers;
+    for (size_t i = 0; i < kCount; ++i) {
+        xfers.push_back(npu_urma::Xfer{
+            npu_urma::Op::kWrite,
+            reinterpret_cast<uint64_t>(source.data() + i),
+            reinterpret_cast<uint64_t>(target.data() + i), 1, i + 1});
+    }
+    size_t posted = 0;
+    ASSERT_TRUE(adapter->post(channels[0], xfers, posted).ok());
+    ASSERT_EQ(posted, kCount);
+
+    npu_urma::NpuUrmaCompletion completion;
+    completion.addChannel(channels[0]);
+    completion.addOutstanding(channels[0], kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        std::vector<npu_urma::Completed> completed;
+        size_t drained_channels = 0;
+        ASSERT_TRUE(completion.drain(adapter, completed, drained_channels).ok());
+        ASSERT_EQ(completed.size(), 1u);
+        EXPECT_EQ(completed[0].token, i + 1);
+        EXPECT_EQ(completion.outstanding(), kCount - i - 1);
+    }
+    std::vector<npu_urma::Completed> completed;
+    size_t drained_channels = 0;
+    ASSERT_TRUE(completion.drain(adapter, completed, drained_channels).ok());
+    EXPECT_TRUE(completed.empty());
+    EXPECT_EQ(completion.outstanding(), 0u);
+
+    completion.clear();
+    ASSERT_TRUE(adapter->destroyChannels(channels).ok());
+    ASSERT_TRUE(adapter->closeEndpoint(context).ok());
+}
+
+TEST_F(NpuUrmaLoopbackEngineTest, DeviceCompletionErrorFailsTask) {
+    ScopedEnvVar completion_error(npu_urma::mock::kCompletionErrorEnv, "1");
+    Request request = makeRequest(Request::WRITE, 0, 8192, NPU_URMA);
+    BatchID batch = client_->allocateBatch(1);
+    ASSERT_NE(batch, 0u);
+    ASSERT_TRUE(client_->submitTransfer(batch, {request}).ok());
+
+    TransferStatus status{};
+    ASSERT_TRUE(WaitUntilTerminal(*client_, batch, 0, status, 5000));
+    EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+    EXPECT_EQ(status.transferred_bytes, 0u);
+    EXPECT_TRUE(client_->freeBatch(batch).ok());
+}
 
 struct NpuUrmaEndpointPair {
     std::shared_ptr<npu_urma::NpuUrmaEndpoint> local_endpoint;

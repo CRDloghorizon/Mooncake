@@ -645,6 +645,30 @@ device endpoints. Both processes require `aclInit` and a valid ACL user device
 ID, including a Host target. hcomm does not support a same-card loopback
 channel, so D2D requires different devices.
 
+The Device-channel AICPU path copies `HcommBatchTransferDesc` arrays into
+request-owned Device buffers and retains a single-argument kernel ABI. Each
+launch carries at most 128 descriptors; larger adapter batches are chunked.
+The kernel uses `HcommBatchTransferOnThread` inside
+`HcommBatchModeStart` / `HcommBatchModeEnd`, followed by
+`HcommChannelFenceOnThread`. Only `HCCL_E_NOT_SUPPORT` from BatchTransfer
+falls back to ordered per-descriptor READ/WRITE OnThread calls. Host CPU
+channels retain their existing NBI and Drain/Fence path.
+
+Submission and completion are separate: result and completion-flag D2H copies
+follow the launch on the same stream, without a per-post stream
+synchronization. Nonblocking polling completes only the ordered ready prefix,
+so an empty poll is not a drain. Partial completions leave the remaining work
+outstanding. A nonzero `native_status` fails the corresponding slices with
+zero transferred bytes rather than reporting success. Fence/quiesce and forced
+result processing provide the final drain before teardown. See
+[NPU URMA Transport](../../design/transfer-engine/transport/npu_urma_transport.md)
+for the data-path details.
+
+The current AICPU JSON no longer registers `TentNpuUrmaAicpuDrain`; normal
+completion does not launch Drain. After upgrading from an older package,
+rebuild and reinstall the AICPU tar, kernel `.so`, and JSON together instead of
+only relinking the example or host binary.
+
 For D2D, start a Device target and an initiator on different NPUs:
 
 ```bash
@@ -678,11 +702,20 @@ pass the target's value as `--segment_id`.
 
 Each measured row uses the Ascend Direct example's format: duration, block size,
 total batch bytes, and throughput. `--slice_size` controls the hcomm slice size
-independently of the Request size. Failed or timed-out batches stop the example
-without producing a bandwidth result for that iteration. This is a manual
-hardware benchmark within the supported UB CTP supernode topology, not a CLOS
-benchmark. Mock loopback results are functional only and must not be used as
-bandwidth evidence.
+independently of the Request size. `--drain_batch` defaults to 16, must be
+greater than zero, and sets `transports/npu_urma/drain_batch`, the maximum
+number of pending slices popped per worker iteration. Values above 128 are
+valid and are chunked into launches of at most 128 descriptors when needed.
+This transport scheduling option does not change `--batch_size`, which remains
+the number of public Requests in a measured batch.
+
+Failed or timed-out batches stop the example without producing a bandwidth
+result for that iteration. This is a manual hardware benchmark within the
+supported UB CTP supernode topology, not a CLOS benchmark. Performance
+validation for the Batch/asynchronous implementation is scoped to D2D
+READ/WRITE; Host CPU behavior is unchanged, and this document reports no
+before/after performance results. Mock loopback results are functional only
+and must not be used as bandwidth evidence.
 
 ## Type Reference
 

@@ -16,6 +16,7 @@
 #ifndef MOONCAKE_TENT_TRANSPORT_NPU_URMA_AICPU_PARAMS_H_
 #define MOONCAKE_TENT_TRANSPORT_NPU_URMA_AICPU_PARAMS_H_
 
+#include <cstddef>
 #include <cstdint>
 
 namespace mooncake::tent::npu_urma {
@@ -29,33 +30,51 @@ struct AicpuParams {
     uint64_t status_addr;
 };
 
-inline constexpr uint32_t kAicpuOperationWrite = 0;
-inline constexpr uint32_t kAicpuOperationRead = 1;
-
-struct AicpuXferParams {
-    uint64_t dst;
-    uint64_t src;
-    uint64_t len;
-    uint32_t operation;
-    uint32_t reserved;
-};
-
-// Matches the default worker drain_batch. The launcher chunks larger batches.
-inline constexpr uint32_t kAicpuMaxBatchSize = 16;
+inline constexpr uint32_t kAicpuMaxDescriptorsPerLaunch = 128;
 
 struct AicpuBatchParams {
     uint64_t thread;
     uint64_t channel;
     uint64_t status_addr;
+    // Device address of a const HcommBatchTransferDesc array.
+    uint64_t desc_addr;
     uint32_t count;
     uint32_t reserved;
-    AicpuXferParams xfers[kAicpuMaxBatchSize];
 };
 
 struct AicpuBatchResult {
     int32_t native_rc;
-    uint32_t posted;
+    uint32_t reserved;
 };
+
+static_assert(sizeof(AicpuParams) == 48, "unexpected AicpuParams layout");
+static_assert(offsetof(AicpuParams, thread) == 0, "unexpected thread offset");
+static_assert(offsetof(AicpuParams, channel) == 8, "unexpected channel offset");
+static_assert(offsetof(AicpuParams, dst) == 16, "unexpected dst offset");
+static_assert(offsetof(AicpuParams, src) == 24, "unexpected src offset");
+static_assert(offsetof(AicpuParams, len) == 32, "unexpected len offset");
+static_assert(offsetof(AicpuParams, status_addr) == 40,
+              "unexpected status_addr offset");
+static_assert(sizeof(AicpuBatchParams) == 40,
+              "unexpected AicpuBatchParams layout");
+static_assert(offsetof(AicpuBatchParams, thread) == 0,
+              "unexpected thread offset");
+static_assert(offsetof(AicpuBatchParams, channel) == 8,
+              "unexpected channel offset");
+static_assert(offsetof(AicpuBatchParams, status_addr) == 16,
+              "unexpected status_addr offset");
+static_assert(offsetof(AicpuBatchParams, desc_addr) == 24,
+              "unexpected desc_addr offset");
+static_assert(offsetof(AicpuBatchParams, count) == 32,
+              "unexpected count offset");
+static_assert(offsetof(AicpuBatchParams, reserved) == 36,
+              "unexpected reserved offset");
+static_assert(sizeof(AicpuBatchResult) == 8,
+              "unexpected AicpuBatchResult layout");
+static_assert(offsetof(AicpuBatchResult, native_rc) == 0,
+              "unexpected native_rc offset");
+static_assert(offsetof(AicpuBatchResult, reserved) == 4,
+              "unexpected reserved offset");
 
 }  // namespace mooncake::tent::npu_urma
 

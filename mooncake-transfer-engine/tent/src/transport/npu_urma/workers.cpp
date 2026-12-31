@@ -140,7 +140,7 @@ Status NpuUrmaWorkers::stop() {
         for (auto& entry : state->inflight) remaining.push_back(entry.second);
         state->inflight.clear();
         for (const auto& inflight : remaining) {
-            resolveInflight(*state, inflight, FAILED, false);
+            resolveInflight(inflight, FAILED, false);
         }
         state->completion.clear();
         state->touched_endpoints.clear();
@@ -678,12 +678,36 @@ void NpuUrmaWorkers::handleCompletion(WorkerState& state,
     auto inflight = it->second;
     state.inflight.erase(it);
 
-    releaseInflight(state, inflight);
-    (void)inflight->completion_token.resolve(COMPLETED, inflight->bytes, false);
+    const bool success = completed.native_status == 0;
+    if (rails_ != nullptr && !inflight->timed_out) {
+        if (success) {
+            const uint64_t now = steadyNowNs();
+            rails_->recordSuccess(inflight->path, inflight->bytes,
+                                  now > inflight->posted_ns
+                                      ? now - inflight->posted_ns
+                                      : 0);
+        } else {
+            rails_->recordError(inflight->path);
+        }
+    }
+    if (!success) {
+        LOG_EVERY_N(ERROR, 100)
+            << "NPU URMA device completion failed: token=" << completed.token
+            << " native_status=" << completed.native_status
+            << " local_nic=" << inflight->path.local_topology_id
+            << " remote_segment=" << inflight->path.remote_segment_id;
+    }
+    releaseInflight(inflight);
+    if (success) {
+        (void)inflight->completion_token.resolve(COMPLETED, inflight->bytes,
+                                                 false);
+    } else {
+        (void)inflight->completion_token.resolve(FAILED, 0, false);
+    }
 }
 
 void NpuUrmaWorkers::releaseInflight(
-    WorkerState& state, const std::shared_ptr<Inflight>& inflight) {
+    const std::shared_ptr<Inflight>& inflight) {
     if (!inflight) return;
     if (inflight->endpoint) {
         inflight->endpoint->releaseOutstanding(inflight->bytes);
@@ -703,20 +727,13 @@ void NpuUrmaWorkers::releaseInflight(
         }
     }
     inflight_count_.fetch_sub(1, std::memory_order_relaxed);
-    if (rails_ != nullptr && !inflight->timed_out) {
-        const uint64_t now = steadyNowNs();
-        rails_->recordSuccess(inflight->path, inflight->bytes,
-                              now > inflight->posted_ns
-                                  ? now - inflight->posted_ns
-                                  : 0);
-    }
 }
 
 void NpuUrmaWorkers::resolveInflight(
-    WorkerState& state, const std::shared_ptr<Inflight>& inflight,
-    TransferStatusEnum outcome, bool retryable) {
+    const std::shared_ptr<Inflight>& inflight, TransferStatusEnum outcome,
+    bool retryable) {
     if (!inflight) return;
-    releaseInflight(state, inflight);
+    releaseInflight(inflight);
     auto resolution = inflight->completion_token.resolve(outcome, 0, retryable);
     if (resolution == NpuUrmaAttemptResolution::kRetryScheduled) {
         enqueueRetry(inflight->pending);
@@ -777,7 +794,7 @@ void NpuUrmaWorkers::scanTimeouts(WorkerState& state) {
         for (const auto& inflight : remaining) {
             state.inflight.erase(inflight->token);
             state.completion.removeChannel(inflight->channel);
-            resolveInflight(state, inflight, TIMEOUT, false);
+            resolveInflight(inflight, TIMEOUT, false);
         }
 
         state.touched_endpoints.erase(

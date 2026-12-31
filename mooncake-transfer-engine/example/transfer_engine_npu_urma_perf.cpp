@@ -54,6 +54,8 @@ DEFINE_bool(target_host_mem, false,
             "Allocate target buffers in host DRAM (cpu:0) instead of NPU "
             "memory");
 DEFINE_uint64(slice_size, 65536, "NPU URMA hcomm slice size in bytes");
+DEFINE_uint32(drain_batch, 16,
+              "Maximum NPU URMA slices popped per worker iteration");
 DEFINE_string(report_unit, "GB", "Report unit: GB|GiB|Gb|MB|MiB|Mb|KB|KiB|Kb");
 DEFINE_uint32(report_precision, 2, "Report precision");
 
@@ -201,6 +203,8 @@ std::unique_ptr<TransferEngine> createEngine(
     config->set("transports/npu_urma/device_filter", endpoint_names);
     config->set("transports/npu_urma/slice_size",
                 static_cast<int64_t>(FLAGS_slice_size));
+    config->set("transports/npu_urma/drain_batch",
+                static_cast<int64_t>(FLAGS_drain_batch));
 
     auto engine = std::make_unique<TransferEngine>(config);
     if (!engine->available()) {
@@ -549,9 +553,9 @@ int main(int argc, char** argv) {
     g_deviceLogicId = FLAGS_device_logicid;
     if (FLAGS_metadata_server != "P2PHANDSHAKE" || FLAGS_batch_size <= 0 ||
         FLAGS_block_size == 0 || FLAGS_block_iteration == 0 ||
-        FLAGS_slice_size == 0) {
+        FLAGS_slice_size == 0 || FLAGS_drain_batch == 0) {
         LOG(ERROR) << "Invalid metadata_server, batch_size, block_size, "
-                      "block_iteration or slice_size";
+                      "block_iteration, slice_size or drain_batch";
         exitAfterFlush(-1);
     }
 

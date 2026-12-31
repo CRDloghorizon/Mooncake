@@ -20,8 +20,8 @@ if(USE_NPU_URMA)
                                                       ${HCOMM_SEC_LIBRARY})
 
     # The device kernel deliberately has no host hcomm link dependency. Its
-    # weak OnThread symbols resolve in the AICPU runtime after the JSON loads
-    # the shared object on the device.
+    # weak Batch/OnThread symbols resolve in the AICPU runtime after the JSON
+    # loads the shared object on the device.
     add_library(tent_npu_urma_aicpu_kernel SHARED aicpu/aicpu_kernel.cpp)
     target_compile_features(tent_npu_urma_aicpu_kernel PRIVATE cxx_std_17)
     target_include_directories(
@@ -36,13 +36,6 @@ if(USE_NPU_URMA)
       "opKernelLib": "AICPUKernel",
       "kernelSo": "libtent_npu_urma_aicpu_kernel.so",
       "functionName": "TentNpuUrmaAicpuPost"
-    }
-  },
-  "TentNpuUrmaAicpuDrain": {
-    "opInfo": {
-      "opKernelLib": "AICPUKernel",
-      "kernelSo": "libtent_npu_urma_aicpu_kernel.so",
-      "functionName": "TentNpuUrmaAicpuDrain"
     }
   },
   "TentNpuUrmaAicpuFence": {

@@ -43,6 +43,10 @@ inline constexpr const char* kFailDestroyEnv =
     "MC_TENT_NPU_URMA_MOCK_FAIL_DESTROY";
 inline constexpr const char* kFailHandshakeEnv =
     "MC_TENT_NPU_URMA_MOCK_FAIL_HANDSHAKE";
+inline constexpr const char* kPollLimitEnv =
+    "MC_TENT_NPU_URMA_MOCK_POLL_LIMIT";
+inline constexpr const char* kCompletionErrorEnv =
+    "MC_TENT_NPU_URMA_MOCK_COMPLETION_ERROR";
 
 struct LoopbackStats {
     uint64_t read_requests{0};

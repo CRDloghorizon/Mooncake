@@ -18,27 +18,30 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <vector>
 
 #include "acl/acl_rt.h"
 #include "aicpu_params.h"
+#include "hcomm_primitives.h"
 #include "tent/common/status.h"
+#include "tent/transport/npu_urma/hcomm_adapter.h"
 
 namespace mooncake::tent::npu_urma {
 
 enum class AicpuOperation : uint8_t {
-    kDrain,
     kFence,
 };
 
 struct AicpuKernel;
+struct AicpuRequest;
 
 // Host-side launcher for the AICPU data plane. hcomm OnThread operations run
 // only inside the device kernel; this class never calls them on the host.
 class AicpuLauncher {
    public:
-    AicpuLauncher() = default;
+    AicpuLauncher();
     ~AicpuLauncher();
 
     AicpuLauncher(const AicpuLauncher&) = delete;
@@ -49,14 +52,14 @@ class AicpuLauncher {
     Status execute(AicpuOperation operation, uint64_t thread, uint64_t channel,
                    int32_t& native_rc);
     Status executeBatch(uint64_t thread, uint64_t channel,
-                        const std::vector<AicpuXferParams>& xfers,
-                        size_t& posted, int32_t& native_rc);
+                        const std::vector<HcommBatchTransferDesc>& descs,
+                        const std::vector<uint64_t>& tokens, size_t& posted);
+    Status poll(std::vector<Completed>& completed);
     void shutdown() noexcept;
 
    private:
     aclrtFuncHandle function(AicpuOperation operation) const noexcept;
-    Status launch(aclrtFuncHandle func, void* param, size_t param_size,
-                  void* result, size_t result_size);
+    Status launch(aclrtFuncHandle func, void* param, size_t param_size);
 
     bool initialized_{false};
     int32_t user_dev_id_{-1};
@@ -66,6 +69,10 @@ class AicpuLauncher {
     // Shared per device, ACL context and JSON path; stream/status stay local.
     std::shared_ptr<AicpuKernel> kernel_;
     void* status_{nullptr};
+    void* device_one_{nullptr};
+    // The launcher owns requests until their ordered completion or shutdown.
+    std::deque<std::unique_ptr<AicpuRequest>> pending_;
+    bool force_complete_{false};
 };
 
 }  // namespace mooncake::tent::npu_urma

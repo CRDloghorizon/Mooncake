@@ -48,10 +48,10 @@ class NpuUrmaCompletion {
 
     void addOutstanding(const ChannelPtr& channel, size_t xfers);
 
-    // Drains every channel that still has outstanding work, round-robin, and
+    // Polls every channel that still has outstanding work, round-robin, and
     // appends the completed tokens in the order the adapter reports them.
-    // A channel that fails to drain keeps its outstanding count: there is no
-    // drain guarantee, so its tokens and buffers must stay alive.
+    // Outstanding decreases only by the number actually reported. A channel
+    // that fails to poll keeps its count, tokens and buffers alive.
     Status drain(const std::shared_ptr<HcommAdapter>& adapter,
                  std::vector<Completed>& completed,
                  size_t& drained_channels);

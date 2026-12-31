@@ -93,7 +93,10 @@ Status NpuUrmaCompletion::drain(const std::shared_ptr<HcommAdapter>& adapter,
             std::lock_guard<std::mutex> lock(mutex_);
             for (auto& entry : entries_) {
                 if (entry.channel == channel) {
-                    entry.outstanding = 0;
+                    entry.outstanding =
+                        channel_completed.size() >= entry.outstanding
+                            ? 0
+                            : entry.outstanding - channel_completed.size();
                     break;
                 }
             }

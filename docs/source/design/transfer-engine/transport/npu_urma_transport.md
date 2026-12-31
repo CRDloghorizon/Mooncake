@@ -21,6 +21,24 @@ Install a CANN package that provides the ACL runtime, hcomm headers, and `libhco
 
 D2D requires two different NPUs because hcomm does not support a same-card loopback channel. Both processes require a valid ACL user device ID, including a Host target.
 
+## AICPU Batch Submission
+
+For Device endpoints, the adapter translates transfers into zero-initialized `HcommBatchTransferDesc` entries. Each asynchronous request owns a Device descriptor buffer, and the host launcher copies the descriptors to that buffer before enqueueing `TentNpuUrmaAicpuPost`. The `CPU_KERNEL_MODE=0` ABI still has one `AicpuBatchParams*` argument; it points to the Device array instead of embedding descriptors in the kernel task arguments. A launch carries at most 128 descriptors. Larger adapter batches are split into independent chunks on the same channel stream, preserving submission order.
+
+The kernel wraps each chunk in `HcommBatchModeStart` / `HcommBatchModeEnd`, submits the whole chunk with one `HcommBatchTransferOnThread` call, and executes `HcommChannelFenceOnThread` after successful submission. Only an explicit `HCCL_E_NOT_SUPPORT` result from `HcommBatchTransferOnThread` falls back to ordered per-descriptor `HcommWriteOnThread` / `HcommReadOnThread` calls within the same BatchMode, followed by Fence. Other native errors are reported without a per-descriptor replay.
+
+Host CPU channels (`thread == 0`) keep their existing NBI submission and Drain/Fence completion path; they do not use the AICPU Batch API.
+
+## Asynchronous Completion and Quiesce
+
+After a successful launch, the launcher enqueues a Device `AicpuBatchResult` to pinned Host-result D2H copy, followed by a constant-one to Host-flag D2H copy, on the same stream. It does not immediately synchronize the stream for every post. Normal polling is nonblocking: it checks the pending queue head's Host flag and completes only the continuous ready prefix in submission order. A later request cannot overtake an earlier request, and an empty poll means that no request is ready—not that the channel has drained.
+
+Partial completion reduces channel outstanding work only by the number of completions actually returned. Every completed token carries its `native_status`: zero resolves the corresponding slice as `COMPLETED` with its transferred bytes, while nonzero resolves it as `FAILED` with zero transferred bytes. Native execution failures are therefore not reported as successful transfers.
+
+Final quiesce uses the retained `TentNpuUrmaAicpuFence` entry and stream synchronization, followed by forced ordered result processing before resources are released. A successful Fence/quiesce, rather than an empty nonblocking poll, establishes the final drain guarantee. AICPU Drain is not part of normal completion.
+
+Performance validation for this Batch/asynchronous implementation is scoped to D2D READ/WRITE on supported hardware. The D2H commands below remain functional coverage, and the Host CPU path is unchanged. This document does not report before/after performance results.
+
 ## Build and Deployment
 
 Run the following commands from the Mooncake repository root on an Ascend Linux host:
@@ -41,9 +59,9 @@ cmake --build build-npu-urma \
 cmake --install build-npu-urma
 ```
 
-If the same configuration has already been generated, only the incremental `cmake --build` command is needed after changing the example.
+If the same configuration has already been generated, only the incremental `cmake --build` command is needed after changing the example. This shortcut does not replace the install step after an AICPU kernel or JSON change.
 
-The install step deploys the AICPU kernel package and JSON under the sourced CANN package's `opp/built-in/op_impl/aicpu` directory and registers the package in `conf/ascend_package_load.ini`. Run it with permission to update those CANN directories. Use the same CANN and driver environment for building, installation, and execution.
+The install step deploys the AICPU kernel package and JSON under the sourced CANN package's `opp/built-in/op_impl/aicpu` directory and registers the package in `conf/ascend_package_load.ini`. The current JSON registers `TentNpuUrmaAicpuPost` and `TentNpuUrmaAicpuFence`; `TentNpuUrmaAicpuDrain` has been removed because normal completion no longer launches Drain. When upgrading from an older package, rebuild and reinstall the AICPU tar, kernel `.so`, and JSON together. Relinking only the example or host binary does not deploy the new kernel package. Run the install with permission to update those CANN directories, and use the same CANN and driver environment for building, installation, and execution.
 
 Set the example path for the commands below:
 
@@ -160,8 +178,11 @@ For a quick single-size smoke test, use `--block_size=65536 --block_iteration=1`
 | `--batch_size` | Number of Requests in one measured batch | `32` |
 | `--block_iteration` | Number of measurements; the Request size doubles each time | `10` |
 | `--slice_size` | NPU URMA hcomm slice size in bytes | `65536` |
+| `--drain_batch` | Maximum pending slices popped per worker iteration | `16` |
 | `--report_unit` | Throughput unit: `GB`, `GiB`, `Gb`, `MB`, `MiB`, `Mb`, `KB`, `KiB`, or `Kb` | `GB` |
 | `--report_precision` | Number of digits after the decimal point | `2` |
+
+`--drain_batch` sets `transports/npu_urma/drain_batch` and must be greater than zero. It controls transport scheduling, not the number of public Requests in a measured batch; `--batch_size` retains that meaning. Values greater than 128 are valid: when an adapter batch exceeds the launch limit, the launcher splits it into chunks of at most 128 descriptors. There is no separate AICPU batch-size option.
 
 ### Warm-up and Output
 
@@ -183,7 +204,7 @@ Failed or timed-out batches stop the example without printing a bandwidth result
 
 3. **Route verification**: Check the target's `Target ready` log before comparing results. D2D must show an `npu:N` target location. D2H must show a `cpu:0` target location.
 
-4. **Fair comparison with Ascend Direct**: Use the same `--block_size`, `--batch_size`, `--block_iteration`, `--operation`, and `--report_unit` on both backends. `--slice_size` is specific to NPU URMA and is independent of the Request size.
+4. **Fair comparison with Ascend Direct**: Use the same `--block_size`, `--batch_size`, `--block_iteration`, `--operation`, and `--report_unit` on both backends. `--slice_size` and `--drain_batch` are specific to NPU URMA and are independent of the Request count; keep them fixed when comparing NPU URMA revisions. For NPU URMA tuning, compare `--drain_batch=16/32/64/128` over multiple runs rather than treating a single result as evidence of improvement.
 
 5. **Topology scope**: This is a manual hardware benchmark for the supported UB CTP supernode topology, not a CLOS benchmark. Mock loopback results are functional only and must not be used as bandwidth evidence.
 

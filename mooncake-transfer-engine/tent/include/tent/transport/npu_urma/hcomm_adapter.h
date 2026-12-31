@@ -27,12 +27,11 @@
 //
 // The interface deliberately mirrors hcomm instead of introducing a generic
 // neutral model: hcomm is already a thin wrapper over URMA, and the built-in
-// URMA channel has no completion queue, no per-WR token, no notify and no
-// batch submission. The adapter therefore owns exactly four things that the
-// native API does not provide:
+// URMA channel has no completion queue, no per-WR token and no notify. The
+// adapter therefore owns exactly four things that the native API does not
+// provide:
 //
-//   1. a per-channel token FIFO plus drain aggregation (hcomm completions are
-//      channel-wide and blocking);
+//   1. per-channel ordered tokens and completion aggregation;
 //   2. a channel lifetime table (ChannelHandle is a plain uint64_t);
 //   3. error normalization from HcommResult / HcclResult to tent::Status;
 //   4. a mock injection point so the data path can be tested without hardware.
@@ -140,7 +139,7 @@ struct Xfer {
 
 struct Completed {
     uint64_t token{0};
-    int32_t native_status{0};
+    int32_t native_status{0};  // Zero means successful device execution.
 };
 
 struct ChannelStatus {
@@ -203,9 +202,10 @@ class HcommAdapter {
     // were accepted; those must still be completed through poll().
     virtual Status post(const ChannelPtr& channel,
                         const std::vector<Xfer>& xfers, size_t& posted) = 0;
-    // Channel-wide and blocking. On success every token submitted before the
-    // drain is reported, in submission order. A timeout or a suspending
-    // channel gives no drain guarantee and must not release buffers.
+    // Appends the currently completed token prefix in submission order. An
+    // empty list means no new completions, not an empty channel. Errors give
+    // no completion guarantee and must not release buffers. fence() followed
+    // by poll() provides the final drain during quiesce.
     virtual Status poll(const ChannelPtr& channel,
                         std::vector<Completed>& completed) = 0;
     virtual Status fence(const ChannelPtr& channel) = 0;

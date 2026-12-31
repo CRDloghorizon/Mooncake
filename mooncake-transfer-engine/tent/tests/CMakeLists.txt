@@ -665,6 +665,58 @@ if(USE_UB)
   endif()
 endif()
 
+# Compile the product AICPU kernel against a minimal hcomm ABI. The test's
+# strong definitions override the kernel's weak imports, so no CANN package or
+# NPU is needed.
+set(_TENT_NPU_URMA_AICPU_TEST_INCLUDE
+    "${CMAKE_CURRENT_BINARY_DIR}/npu_urma_aicpu_test_include")
+file(MAKE_DIRECTORY "${_TENT_NPU_URMA_AICPU_TEST_INCLUDE}")
+file(WRITE "${_TENT_NPU_URMA_AICPU_TEST_INCLUDE}/hcomm_primitives.h" [=[
+#ifndef HCOMM_PRIMITIVES_H
+#define HCOMM_PRIMITIVES_H
+
+#include <stdint.h>
+
+typedef uint64_t ThreadHandle;
+typedef uint64_t ChannelHandle;
+typedef enum {
+    HCOMM_TRANSFER_TYPE_INVALID = -1,
+    HCOMM_TRANSFER_TYPE_WRITE = 0,
+    HCOMM_TRANSFER_TYPE_READ = 4
+} HcommTransferType;
+typedef struct {
+    HcommTransferType transType;
+    uint8_t reserved[4];
+    union {
+        uint8_t raws[56];
+        struct {
+            uint64_t len;
+            void* dst;
+            void* src;
+        } write;
+        struct {
+            uint64_t len;
+            void* dst;
+            void* src;
+        } read;
+    } transferInfo;
+} HcommBatchTransferDesc;
+
+#endif
+]=])
+add_executable(
+  tent_npu_urma_aicpu_batch_kernel_test
+  npu_urma_aicpu_batch_kernel_test.cpp
+  ../src/transport/npu_urma/aicpu/aicpu_kernel.cpp)
+target_compile_features(tent_npu_urma_aicpu_batch_kernel_test
+                        PRIVATE cxx_std_17)
+target_include_directories(tent_npu_urma_aicpu_batch_kernel_test
+                           PRIVATE ${_TENT_NPU_URMA_AICPU_TEST_INCLUDE})
+target_link_libraries(tent_npu_urma_aicpu_batch_kernel_test
+                      PRIVATE gtest gtest_main)
+add_test(NAME tent_npu_urma_aicpu_batch_kernel_test
+         COMMAND tent_npu_urma_aicpu_batch_kernel_test)
+
 if(USE_NPU_URMA)
   # Engine-level NPU URMA run on the test-only loopback hcomm adapter (no NPU
   # hardware). The adapter source is already part of tent_xport_npu_urma when

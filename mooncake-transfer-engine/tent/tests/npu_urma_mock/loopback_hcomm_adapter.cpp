@@ -42,6 +42,12 @@ bool envEnabled(const char* name) {
     return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
 }
 
+uint64_t envUnsigned(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') return 0;
+    return static_cast<uint64_t>(std::strtoull(value, nullptr, 10));
+}
+
 class LoopbackContext final : public Context {
    public:
     [[nodiscard]] bool valid() const noexcept override { return true; }
@@ -266,11 +272,18 @@ class LoopbackHcommAdapter final : public HcommAdapter {
             // No drain guarantee: tokens stay queued.
             return Status::TimedOut("injected drain failure" LOC_MARK);
         }
+        const uint64_t limit = envUnsigned(mock::kPollLimitEnv);
+        const int32_t native_status =
+            envEnabled(mock::kCompletionErrorEnv) ? 17 : 0;
         std::lock_guard<std::mutex> lock(loopback->mutex());
-        for (uint64_t token : loopback->tokens()) {
-            completed.push_back(Completed{token, 0});
+        uint64_t produced = 0;
+        while (!loopback->tokens().empty() &&
+               (limit == 0 || produced < limit)) {
+            completed.push_back(
+                Completed{loopback->tokens().front(), native_status});
+            loopback->tokens().pop_front();
+            ++produced;
         }
-        loopback->tokens().clear();
         return Status::OK();
     }
 

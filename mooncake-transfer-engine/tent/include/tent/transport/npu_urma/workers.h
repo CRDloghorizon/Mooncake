@@ -154,10 +154,8 @@ class NpuUrmaWorkers {
                                     NpuUrmaPostPath& path, ChannelPtr& channel);
     std::vector<NpuUrmaContextPtr> orderedLocalDevices(uint64_t device_mask);
     void handleCompletion(WorkerState& state, const Completed& completed);
-    void releaseInflight(WorkerState& state,
-                         const std::shared_ptr<Inflight>& inflight);
-    void resolveInflight(WorkerState& state,
-                         const std::shared_ptr<Inflight>& inflight,
+    void releaseInflight(const std::shared_ptr<Inflight>& inflight);
+    void resolveInflight(const std::shared_ptr<Inflight>& inflight,
                          TransferStatusEnum outcome, bool retryable);
     void scanTimeouts(WorkerState& state);
     void failUnposted(const PendingSlice& pending, TransferStatusEnum outcome,
